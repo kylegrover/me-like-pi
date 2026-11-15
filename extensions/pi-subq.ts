@@ -13,13 +13,15 @@ export default function (pi: ExtensionAPI) {
     models: [
       {
         type: "classifier",
-        id: "subq-snap-1.1",
-        name: "SubQ Snap 1.1",
+        // 1.2 replaced 1.1 (deprecated, shutdown 2026-11-11 per the models page;
+        // still listed by /v1/models on 2026-11-14).
+        id: "subq-snap-1.2",
+        name: "SubQ Snap 1.2",
         api: "typesafe-system-one",
         // Pi 1.3.0's System One adapter rejects images. Do not advertise them.
         input: ["text"],
         contextWindow: 393216,
-        // https://docs.subq.ai/using-the-api/models/ — reviewed 2026-10-24.
+        // https://docs.subq.ai/using-the-api/models/ — reviewed 2026-11-14 (unchanged).
         cost: { input: 0.04, output: 0, cacheRead: 0, cacheWrite: 0 },
       },
     ],

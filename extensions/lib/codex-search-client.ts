@@ -8,6 +8,17 @@ export const MAX_RESULT_CHARS = 12_000;
 export const TIMEOUT_MS = 60_000;
 
 type Fetcher = typeof fetch;
+
+/** ChatGPT account ID from a Codex OAuth access token (JWT claim). */
+export function accountIdFromToken(token: string): string | undefined {
+  const parts = token.split(".");
+  if (parts.length !== 3) return undefined;
+  try {
+    const value = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"));
+    const id = value?.["https://api.openai.com/auth"]?.chatgpt_account_id;
+    return typeof id === "string" && id.length > 0 ? id : undefined;
+  } catch { return undefined; }
+}
 export type SearchResult = {
   text: string;
   citations: { title: string; url: string }[];

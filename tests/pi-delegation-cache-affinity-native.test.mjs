@@ -40,8 +40,8 @@ for (const provider of ['openai', 'openai-codex']) {
       assert.ok(wire);
       assert.equal(original.prompt_cache_key, workerId);
       assert.equal(wire.body.prompt_cache_key, parentKey);
-      // Legacy Codex spells the header with a hyphen; newer OpenAI uses underscore.
-      const sessionHeader = provider === 'openai' ? 'session_id' : 'session-id';
+      // Codex uses session-id; OpenAI used session_id until Pi 1.5.1, session-id since.
+      const sessionHeader = provider === 'openai' && wire.headers.has('session_id') ? 'session_id' : 'session-id';
       assert.equal(wire.headers.get(sessionHeader), workerId);
       assert.equal(wire.headers.get('x-client-request-id'), workerId);
       assert.deepEqual(wire.body, JSON.parse(JSON.stringify({ ...original, prompt_cache_key: parentKey })));
