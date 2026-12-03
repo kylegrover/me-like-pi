@@ -7,7 +7,7 @@ import { probeCases, applyProbeAffinity } from '../scripts/lib/delegation-cache-
 const root = process.env.PI_PACKAGE_ROOT;
 const native = root ? loadDelegationNative(root) : undefined;
 
-for (const provider of ['openai', 'openai-codex']) {
+for (const provider of ['openai']) {
   test(`${provider}: payload-only affinity keeps worker headers independent (offline wire capture)`,
     { skip: !root }, async () => {
       const n = await native, model = n.models.find(m => m.provider === provider);
@@ -40,7 +40,7 @@ for (const provider of ['openai', 'openai-codex']) {
       assert.ok(wire);
       assert.equal(original.prompt_cache_key, workerId);
       assert.equal(wire.body.prompt_cache_key, parentKey);
-      // Codex uses session-id; OpenAI used session_id until Pi 1.5.1, session-id since.
+      // OpenAI used session_id until Pi 1.5.1, session-id since.
       const sessionHeader = provider === 'openai' && wire.headers.has('session_id') ? 'session_id' : 'session-id';
       assert.equal(wire.headers.get(sessionHeader), workerId);
       assert.equal(wire.headers.get('x-client-request-id'), workerId);

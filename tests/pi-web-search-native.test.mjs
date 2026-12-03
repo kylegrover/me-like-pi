@@ -91,14 +91,13 @@ test('codex backend: uses login, never touches searxng', { skip: !root }, async 
   registerWebSearch(pi, {
     load: () => ({ backend: 'codex' }),
     searxng: async () => { throw new Error('searxng must not be called'); },
-    codex: async (query, token, account) => ({ text: 'Answer for ' + query + ' ' + token + '/' + account,
+    codex: async (query, token) => ({ text: 'Answer for ' + query + ' ' + token,
       citations: [{ title: 'Ref', url: 'https://example.org' }], searchCalls: 1, usage: { inputTokens: 1 } }),
-    readCredential: () => ({ type: 'oauth', accountId: 'ACCT' }),
   });`, async ({ tool, emit }) => {
     emit('before_agent_start');
     const r = await execute(tool, ['q']);
     assert.equal(r.details.backend, 'codex');
-    assert.match(r.content[0].text, /Answer for q FAKE\/ACCT/);
+    assert.match(r.content[0].text, /Answer for q FAKE/);
     assert.match(r.content[0].text, /- Ref: https:\/\/example.org/);
     assert.match(render(tool, r), /^codex · 1\/1 completed/);
   });

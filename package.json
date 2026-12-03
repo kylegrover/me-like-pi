@@ -6,7 +6,23 @@
   "type": "module",
   "keywords": ["pi-package"],
   "pi": {
-    "extensions": ["./extensions/*.ts"],
+    "extensions": [
+      "./extensions/pi-read-from-top.ts",
+      "./extensions/pi-includes.ts",
+      "./extensions/pi-warm-compact.ts",
+      "./extensions/pi-grab.ts",
+      "./extensions/pi-thinking-shortcuts.ts",
+      "./extensions/pi-autocontinue.ts",
+      "./extensions/pi-cache-observability.ts",
+      "./extensions/pi-sprint.ts",
+      "./extensions/pi-subq.ts",
+      "./extensions/pi-split.ts",
+      "./extensions/pi-ask-expert.ts",
+      "./extensions/pi-command-log.ts",
+      "./extensions/pi-local-links.ts",
+      "./extensions/pi-codex-search-pilot.ts",
+      "./extensions/pi-delegate.ts"
+    ],
     "skills": ["./skills"]
   },
   "peerDependencies": {

@@ -8,22 +8,22 @@ import { comparePayloads, syntheticTranscript } from '../../scripts/lib/delegati
 export async function loadDelegationNative(root) {
   const native = file => import(pathToFileURL(resolve(root, file)).href);
   const ai = file => native(piDependency(root, '@earendil-works/pi-ai', `dist/${file}`));
-  const [{ OPENAI_CODEX_MODELS }, { OPENAI_MODELS }, codex, openai, transcript, messages, manager] =
+  const [{ OPENAI_MODELS }, openai, transcript, messages, manager] =
     await Promise.all([
-      ai('providers/openai-codex.models.js'), ai('providers/openai.models.js'),
-      ai('api/openai-codex-responses.js'), ai('api/openai-responses.js'),
+      ai('providers/openai.models.js'),
+      ai('api/openai-responses.js'),
       ai('utils/transcript.js'), native('dist/core/messages.js'), native('dist/core/session-manager.js'),
     ]);
-  const models = [OPENAI_CODEX_MODELS['gpt-6-astra'], OPENAI_MODELS['gpt-6-astra']];
+  const models = [OPENAI_MODELS['gpt-6-astra']];
   assert.ok(models.every(Boolean), 'Pinned Astra models missing; re-review catalog');
   const fakeJwt = `synthetic.${Buffer.from(JSON.stringify({
     'https://api.openai.com/auth': { chatgpt_account_id: 'synthetic-account' },
   })).toString('base64url')}.not-a-signature`;
   async function capture(model, history, sessionId = 'synthetic-parent', subscription = false, streamOptions = {}) {
     let payload, networkCalls = 0;
-    const adapter = model.api === 'openai-codex-responses' ? codex : openai;
+    const adapter = openai;
     const result = await adapter.stream(model, { messages: history }, {
-      apiKey: model.api === 'openai-codex-responses' || subscription ? fakeJwt : 'sk-synthetic-not-a-key',
+      apiKey: subscription ? fakeJwt : 'sk-synthetic-not-a-key',
       sessionId, transport: 'sse', maxRetries: 0, reasoningEffort: 'medium', ...streamOptions,
       fetch: async () => { networkCalls++; throw new Error('NETWORK FORBIDDEN'); },
       onPayload(body) {

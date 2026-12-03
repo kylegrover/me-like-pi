@@ -44,7 +44,7 @@ test('cross-provider handback restores original model and retains native worker 
   const h = handoffHarness({ sm });
   h.setModel({ provider: 'claude-code', id: 'claude-opus', api: 'claude-code-stream-json' });
   h.setThinking('high');
-  await h.start('--model openai-codex/gpt-6-luna --thinking xhigh -- bounded OpenAI pass');
+  await h.start('--model openai/gpt-6-luna --thinking xhigh -- bounded OpenAI pass');
   assert.equal(h.saved().worker.id, 'gpt-6-luna');
   assert.equal(h.saved().workerThinking, 'xhigh');
   const source = sm.appendMessage({ role: 'toolResult', toolName: 'read', toolCallId: 'test', isError: false,

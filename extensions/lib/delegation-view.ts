@@ -9,8 +9,10 @@ export function progressLines(p: Progress, now = Date.now()) {
     ...p.recent.map(line => `  › ${line}`)];
 }
 /** One-line summary for a finished worker, from runDelegate() details. */
-export function summaryLine(d: { status?: string; elapsedMs?: number; requests?: number; tools?: number; toolErrors?: number; isError?: boolean }) {
+export function summaryLine(d: { status?: string; elapsedMs?: number; requests?: number; tools?: number; toolErrors?: number;
+  isError?: boolean; mode?: string; provider?: string; model?: string }) {
   const parts = [d.status ?? (d.isError ? "incomplete" : "completed")];
+  if (d.mode === "fresh" && d.provider && d.model) parts.push(`fresh ${d.provider}/${d.model}`);
   if (typeof d.elapsedMs === "number") parts.push(seconds(d.elapsedMs));
   if (typeof d.requests === "number") parts.push(plural(d.requests, "request"));
   if (typeof d.tools === "number") parts.push(plural(d.tools, "tool call"));

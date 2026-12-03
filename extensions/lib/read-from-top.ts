@@ -15,7 +15,18 @@ export type ScrollLike = {
   updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void;
 };
 
-type ContainerLike = { children: unknown[]; mouseLayout?: { children: { component: unknown; height: number }[] } };
+type Row = { component: unknown; height: number };
+type ContainerLike = {
+  children: unknown[];
+  mouseLayout?: { children: Row[] }; // Pi <= 1.5
+  childLines?: { children: unknown[]; parts: readonly (readonly string[])[] }; // Pi 1.6+
+};
+
+/** Each child's rendered height from the last render, in either pi-tui layout shape. */
+function rowsOf(c: ContainerLike | undefined): Row[] | undefined {
+  if (c?.childLines) return c.childLines.children.map((component, i) => ({ component, height: c.childLines!.parts[i]?.length ?? 0 }));
+  return c?.mouseLayout?.children;
+}
 
 const HOOK = Symbol.for("pi-read-from-top.hook");
 const PATCHED = Symbol.for("pi-read-from-top.patched");
@@ -49,7 +60,7 @@ function containers(view: ScrollLike): { doc: ContainerLike; chat: ContainerLike
 
 /** Rendered line offset of chat child `index`, from the last render; undefined if not rendered yet. */
 export function lineOffset(doc: ContainerLike, chat: ContainerLike, index: number): number | undefined {
-  const docRows = doc.mouseLayout?.children, chatRows = chat.mouseLayout?.children;
+  const docRows = rowsOf(doc), chatRows = rowsOf(chat);
   if (!docRows || !chatRows || chatRows.length <= index || chatRows.length !== chat.children.length) return undefined;
   let top = 0;
   for (const row of docRows) { if (row.component === chat) break; top += row.height; }
@@ -74,7 +85,7 @@ const isThinking = (c: any) => !!c && "child" in c && typeof c.onMouse === "func
 export function leadingThinkingRows(reply: unknown): number | undefined {
   const outer = isContainer(reply) ? reply : undefined;
   const content = outer?.children.length === 1 && isContainer(outer.children[0]) ? outer.children[0] : undefined;
-  const rows = content?.mouseLayout?.children;
+  const rows = rowsOf(content);
   if (!content || !rows || rows.length !== content.children.length) return 0;
   let skip = 0;
   for (const row of rows) {

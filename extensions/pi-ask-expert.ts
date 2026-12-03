@@ -1,16 +1,15 @@
 import { join } from "node:path";
 import { Type } from "typebox";
 import * as sdk from "@earendil-works/pi-coding-agent";
-import { readStoredCredential } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { EXPERT, EXPERT_SYSTEM, EXPERT_TOOLS, MAX_CONTEXT, MAX_QUESTION, MAX_REQUESTS, TIMEOUT_MS,
   askerSpan, earlierConsultations, expertPrompt, expertThinking } from "./lib/ask-expert.ts";
 import { readSpan } from "./lib/delegation-history.ts";
-import { MAX_QUERIES, MAX_QUERY_CHARS, SEARCH_MODEL, accountIdFromToken, runCodexBatch, searchCodex } from "./lib/codex-search-client.ts";
+import { MAX_QUERIES, MAX_QUERY_CHARS, SEARCH_MODEL, SEARCH_PROVIDER, runCodexBatch, searchCodex } from "./lib/codex-search-client.ts";
 
 // ask_expert: the working model asks Astra one question.
 //  - Astra gets the question, a context block and a list of earlier consultations. It can read files,
-//    search the web (search client's model, same Codex login) and read the asker's conversation
+//    search the web (search client's model, same `openai` login) and read the asker's conversation
 //    (asker_session). Nothing that writes or runs. A fresh session per question, saved in
 //    ~/.pi/agent/experts/.
 //  - Astra only: if it's unavailable or fails, the tool says so with the error. No fallback.
@@ -99,12 +98,10 @@ export default function (pi: sdk.ExtensionAPI) {
           description: `Search the public web (up to three queries). Returns a hosted summary with citations (runs on ${SEARCH_MODEL}).`,
           parameters: Type.Object({ queries: Type.Array(Type.String({ minLength: 1, maxLength: MAX_QUERY_CHARS }), { minItems: 1, maxItems: MAX_QUERIES }) }),
           async execute(_tid, { queries }, toolSignal) {
-            const token = await registry.getApiKeyForProvider("openai-codex");
-            const cred = readStoredCredential("openai-codex") as { type?: string; accountId?: string } | undefined;
-            const accountId = token && ((cred?.type === "oauth" && cred.accountId?.trim()) || accountIdFromToken(token));
-            if (!token || !accountId) throw new Error("no Codex login for web search");
+            const token = await registry.getApiKeyForProvider(SEARCH_PROVIDER);
+            if (!token) throw new Error("no openai login for web search");
             const deadline = AbortSignal.any([AbortSignal.timeout(60_000), controller.signal, ...(toolSignal ? [toolSignal] : [])]);
-            const batch = await runCodexBatch(queries, q => searchCodex(q, token, accountId, deadline), deadline);
+            const batch = await runCodexBatch(queries, q => searchCodex(q, token, deadline), deadline);
             const text = batch.attempts.map((r, i) => r.error ? `Query ${i + 1}: FAILED (${r.error})`
               : `Query ${i + 1}: ${r.query}\n${r.result?.text}\nCitations:\n${r.result?.citations.map(c => `- ${c.title}: ${c.url}`).join("\n") || "(none)"}`).join("\n\n");
             if (!batch.completedCount) throw new Error(text);

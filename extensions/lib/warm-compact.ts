@@ -95,6 +95,8 @@ export function realScale(realTokens: number | undefined, estimatedTotal: number
 
 export type WarmOptions = {
   mode: "edit" | "summary";
+  /** Edit only what came after the previous compaction's boundary, and never merge (cache stays warm). */
+  light?: boolean;
   /** Real tokens kept verbatim at the end. */
   keep: number;
   /** Fraction of the new conversation text to keep (edit mode; default 0.4); "auto" lets the model choose in 25-60%. */
@@ -104,10 +106,75 @@ export type WarmOptions = {
   focus?: string;
   errors: string[];
 };
-export const DEFAULT_KEEP = 30_000;
+/**
+ * Copy of `messages` with `cacheBoundary: true` on the last non-system message before each message
+ * whose timestamp is in `times` (the first kept message of a compaction). The Claude fork puts a
+ * cache marker there. Undefined when none is found.
+ */
+export function flagBefore(messages: any[], times: number[]): any[] | undefined {
+  const targets = new Set<number>();
+  for (const t of times) {
+    const i = messages.findIndex(m => m?.role !== "system" && m?.timestamp === t);
+    let j = i - 1;
+    while (j >= 0 && messages[j]?.role === "system") j--;
+    if (i > 0 && j >= 0) targets.add(j);
+  }
+  if (targets.size === 0) return undefined;
+  return messages.map((m, i) => targets.has(i) ? { ...m, cacheBoundary: true } : m);
+}
+
+/** What the context is made of when `/warm-compact` opens its dialog (real tokens). */
+export type Makeup = {
+  /** Whole context, as the provider last reported it. */
+  total: number;
+  /** Before the newest boundary: what earlier runs already compacted (0 without a boundary). */
+  compacted: number;
+  /** After the boundary (or from the start), up to the kept tail: what light would compact. */
+  fresh: number;
+  /** The kept tail. */
+  kept: number;
+  hasBoundary: boolean;
+  /** Minutes since the newest model request, if known. */
+  idleMinutes?: number;
+};
+
+/** Past this much already-compacted history the dialog suggests deep. (Not a share of the context:
+ * right after a deep run the compacted part is about half, which would always suggest deep.) */
+export const DEEP_HISTORY_TOKENS = 80_000;
+/** A request older than this probably finds the cache expired (1 h lifetime, with margin). */
+export const COLD_MINUTES = 55;
+
+/** Light unless there's a reason for deep; the reason is shown in the dialog. */
+export function suggestCompact(m: Makeup): { pick: "light" | "deep"; reason?: string } {
+  const k = (n: number) => `${Math.round(n / 1000)}k`;
+  if (!m.hasBoundary) return { pick: "deep", reason: "no earlier compaction here for light to build on" };
+  if (m.idleMinutes !== undefined && m.idleMinutes >= COLD_MINUTES)
+    return { pick: "deep", reason: `the cache has probably expired (last request ${Math.round(m.idleMinutes)} min ago), so everything is rewritten anyway` };
+  if (m.compacted >= DEEP_HISTORY_TOKENS)
+    return { pick: "deep", reason: `~${k(m.compacted)} is already-compacted history that light can't touch: a good time for a deep run` };
+  return { pick: "light" };
+}
+
+/**
+ * Rough outcome of each mode, for the dialog: context after, tokens written to cache by the next
+ * request, and dollars (Opus 5.5: cache write $5/M, cache read $0.20/M, output $20/M). Both modes
+ * are assumed to keep `target` of what they compact; deep also re-compacts the compacted part.
+ */
+export function estimateModes(m: Makeup, target = 0.4) {
+  const overhead = Math.max(0, m.total - m.compacted - m.fresh - m.kept);
+  const usd = (write: number, output: number) => (write * 5 + m.total * 0.2 + output * 20) / 1e6;
+  const lightNew = m.fresh * target + m.kept;
+  const deepNew = (m.compacted + m.fresh) * target + m.kept;
+  return {
+    light: { after: overhead + m.compacted + lightNew, write: lightNew, usd: usd(lightNew, 1_000) },
+    deep: { after: overhead + deepNew, write: deepNew, usd: usd(deepNew, 8_000) },
+  };
+}
+
+export const DEFAULT_KEEP = 20_000;
 export const DEFAULT_BUDGET = 40_000;
 
-/** `/warm-compact [edit|summary] [keep=30k] [target=40%|auto] [budget=40k|off] [focus…]` */
+/** `/warm-compact [edit|deep|light|summary] [keep=20k] [target=40%|auto] [budget=40k|off] [focus…]` */
 export function parseWarmArgs(args: string): WarmOptions {
   const o: WarmOptions = { mode: "edit", keep: DEFAULT_KEEP, budget: DEFAULT_BUDGET, errors: [] };
   const words = args.trim().split(/\s+/).filter(Boolean);
@@ -115,7 +182,12 @@ export function parseWarmArgs(args: string): WarmOptions {
   const tokens = (v: string) => { const m = /^(\d+(?:\.\d+)?)(k?)$/i.exec(v); return m ? Math.round(Number(m[1]) * (m[2] ? 1000 : 1)) : NaN; };
   for (; i < words.length; i++) {
     const w = words[i]!;
-    if (i === 0 && /^(edit|summary)$/i.test(w)) { o.mode = w.toLowerCase() as WarmOptions["mode"]; continue; }
+    if (i === 0 && /^(edit|deep|summary|light)$/i.test(w)) {
+      const word = w.toLowerCase();
+      o.mode = word === "summary" ? "summary" : "edit";
+      if (word === "light") o.light = true;
+      continue;
+    }
     const kv = /^(keep|target|budget)=(.+)$/i.exec(w);
     if (!kv) break;
     const key = kv[1]!.toLowerCase(), v = kv[2]!;

@@ -12,7 +12,7 @@
  */
 import { estimateMessageTokens, estimateProjected } from "./warm-compact.ts";
 
-export const RESULT_KEEP = 300;   // chars of a tool result kept in its placeholder
+export const RESULT_KEEP = 300;   // chars of a tool result kept in its placeholder: half from the start, half from the end
 export const ARGS_KEEP = 200;     // chars of tool-call arguments kept
 export const STUB_OVER = 400;     // only stub results / arguments longer than this
 export const FOLDED_FILLER = "[folded into the note above]";
@@ -36,6 +36,41 @@ const textOf = (content: any): string =>
 export const recallNote = (id: string, what: string, chars: number) =>
   `[… ${chars.toLocaleString("en-US")} more chars of ${what} elided; context_recall("${id}") restores the original]`;
 
+/**
+ * Tool-call arguments with each long string shortened in place. Keys and types stay, so the
+ * call still fits its tool: OpenAI grammar tools (codemode) need their one string input.
+ */
+export function shortenStrings(entryId: string, value: any): any {
+  if (typeof value === "string") {
+    return value.length > STUB_OVER ? `${value.slice(0, ARGS_KEEP)}${recallNote(entryId, "arguments", value.length - ARGS_KEEP)}` : value;
+  }
+  if (Array.isArray(value)) return value.map((v) => shortenStrings(entryId, v));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, shortenStrings(entryId, v)]));
+  return value;
+}
+
+/**
+ * Older passes replaced long arguments with `{ _elided }`. A tool with one required string
+ * input (codemode as an OpenAI grammar tool) can't be replayed that way: put the text there.
+ */
+export function repairElided(messages: any[], inputOf: (tool: string) => string | undefined): any[] | undefined {
+  let changed = false;
+  const out = messages.map((m) => {
+    if (m?.role !== "assistant" || !Array.isArray(m.content)) return m;
+    let touched = false;
+    const content = m.content.map((b: any) => {
+      const key = b?.type === "toolCall" && typeof b.arguments?._elided === "string" ? inputOf(b.name) : undefined;
+      if (!key) return b;
+      touched = true;
+      return { ...b, arguments: { [key]: b.arguments._elided } };
+    });
+    if (!touched) return m;
+    changed = true;
+    return { ...m, content };
+  });
+  return changed ? out : undefined;
+}
+
 /** The message an entry contributes, if it is a single plain message. */
 const only = (p: Projected) => (p.messages.length === 1 ? p.messages[0] : undefined);
 
@@ -47,11 +82,14 @@ export function ruleContent(entryId: string, m: any): any[] | undefined {
     const images = blocks.filter((b: any) => b?.type === "image").length;
     if (text.length <= STUB_OVER && images === 0) return undefined;
     if (text.includes("context_recall(\"") && images === 0) return undefined; // already a placeholder from an earlier pass
-    const head = text.slice(0, RESULT_KEEP);
-    const rest = text.length - head.length;
-    const note = rest > 0 ? recallNote(entryId, "tool output", rest) : "";
+    // Start and end: the end is often the outcome (test totals, the error, an exit code).
+    const half = RESULT_KEEP / 2;
+    const cut = text.length > RESULT_KEEP;
+    const head = cut ? text.slice(0, half) : text;
+    const tail = cut ? text.slice(-half) : "";
+    const note = cut ? recallNote(entryId, "tool output", text.length - RESULT_KEEP) : "";
     const img = images ? `[${images} image(s) elided; context_recall("${entryId}") restores them]` : "";
-    return [{ type: "text", text: [head, note, img].filter(Boolean).join("\n") }];
+    return [{ type: "text", text: [head, note, tail, img].filter(Boolean).join("\n") }];
   }
   if (m?.role === "assistant" && Array.isArray(m.content)) {
     let changed = false;
@@ -60,10 +98,9 @@ export function ruleContent(entryId: string, m: any): any[] | undefined {
       if (b?.type === "thinking" || b?.type === "redactedThinking") { changed = true; continue; }
       if (b?.type === "toolCall") {
         const json = JSON.stringify(b.arguments ?? {});
-        if (json.length > STUB_OVER && b.arguments?._elided === undefined) {
-          changed = true;
-          out.push({ ...b, arguments: { _elided: `${json.slice(0, ARGS_KEEP)}${recallNote(entryId, "arguments", json.length - ARGS_KEEP)}` } });
-          continue;
+        if (json.length > STUB_OVER && b.arguments?._elided === undefined && !json.includes("context_recall(\"")) {
+          const args = shortenStrings(entryId, b.arguments ?? {});
+          if (JSON.stringify(args) !== json) { changed = true; out.push({ ...b, arguments: args }); continue; }
         }
       }
       out.push(b);
@@ -109,7 +146,7 @@ export function mapText(items: MapItem[]): string {
 }
 
 /** Read the JSON edit plan from the model's reply. */
-export function parsePlan(reply: string): { ops?: Op[]; invalid?: string[]; error?: string } {
+export function parsePlan(reply: string): { ops?: Op[]; invalid?: string[]; error?: string; recap?: string } {
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(reply);
   const raw = (fenced ? fenced[1] : reply).trim();
   let data: any;
@@ -126,7 +163,8 @@ export function parsePlan(reply: string): { ops?: Op[]; invalid?: string[]; erro
     else if (o?.op === "merge" && typeof o.text === "string" && o.text.trim()) ops.push({ op: "merge", text: o.text.trim() });
     else invalid.push(`malformed op: ${JSON.stringify(o).slice(0, 120)}`);
   }
-  return { ops, invalid };
+  const recap = typeof data?.recap === "string" && data.recap.trim() ? data.recap.trim() : undefined;
+  return { ops, invalid, ...(recap ? { recap } : {}) };
 }
 
 const roleOf = (p: Projected) => only(p)?.role;
@@ -173,6 +211,7 @@ export function applyPlan(projected: Projected[], start: number, cut: number, it
       if (p.sourceEntry.type !== "message" && p.sourceEntry.type !== "custom_message") continue;
       const role = roleOf(p);
       if (role === "user" || role === "custom") { runOpen = false; continue; } // user messages always stay
+      if (role !== "assistant" && role !== "toolResult") continue; // e.g. Pi's system updates: not editable
       folded.add(i);
       if (role === "assistant" && !runOpen) {
         // First message of an assistant run: the note, or a pointer back to it.
@@ -386,13 +425,16 @@ export function editRequest(boundaryHint: string, items: MapItem[], rulesSaved: 
   return `[pi-warm-compact request]
 This is a context-compaction step, not a task. Do not call any tools. Reply with exactly one \`\`\`json block and nothing else.
 
-The history before ${boundaryHint} will be compacted with edits, not replaced by a summary. That message and everything after it stay verbatim. In the older part, tool output and long tool-call arguments are already shortened automatically to their opening plus a recall handle, and thinking is dropped (about ${Math.round(rulesSaved / 1000)}k tokens saved). Your job is the conversation text: below is a map of the older user and assistant messages (#n, role, size, opening).
+The history before ${boundaryHint} will be compacted with edits, not replaced by a summary. That message and everything after it stay verbatim. In the older part, tool output is already shortened automatically to its start and end plus a recall handle, long tool-call arguments to their opening, and thinking is dropped (about ${Math.round(rulesSaved / 1000)}k tokens saved). Your job is the conversation text: below is a map of the older user and assistant messages (#n, role, size, opening).
 
-Return {"edits": [...]} using:
+Return {"edits": [...], "recap": "..."} using:
 - {"op":"condense","n":12,"text":"..."}: replace message #12's text with a shorter version. Keep exact paths, commands, IDs, numbers, decisions and error messages that may still matter.
 - {"op":"fold","from":3,"to":9,"note":"..."}: replace the assistant work in #3 to #9 with one note. User messages in the range always stay. Only for finished side-quests, dead ends and superseded attempts that later work doesn't build on.
 - {"op":"replace","n":5,"find":"<regex>","with":"..."}: targeted edit inside #5.
 Messages you don't mention stay as they are. Prefer condense over fold. Don't remove anything still needed verbatim.
+Reports from workers, experts and searches (delegate, ask_expert, web search and the like) are often the only record of a result, and their output was shortened too. Where one still matters, condense the assistant message that follows it so that its key findings are kept there.
+
+"recap": 2 to 4 short lines shown to the user under the compaction (not kept as context): where the work stands at the end of the whole conversation, including the newest messages after the compacted part, and the next steps.
 
 ${sizeLine}${again}${merge}${focus ? `\n\nAdditional focus: ${focus}` : ""}
 

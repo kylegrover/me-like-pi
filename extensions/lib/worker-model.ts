@@ -4,7 +4,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export function isOpenAI(model: Model<any>): boolean {
-  return model.provider === "openai" || model.provider === "openai-codex";
+  return model.provider === "openai";
 }
 
 /** Default to the active setting. Only OpenAI workers may request another effort. */

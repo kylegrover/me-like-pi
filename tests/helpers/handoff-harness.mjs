@@ -4,16 +4,16 @@ export function handoffHarness({ sm: nativeSm, navigate: nativeNavigate } = {}) 
   const commands = new Map(), tools = new Map(), handlers = new Map();
   const sent = [], notices = [], models = [], thinkingChanges = [], gitCalls = [], summaries = [];
   let id = 0, leaf = null, entries = [], thinking = 'medium', idle = true, pending = false;
-  let model = { provider: 'openai-codex', id: 'gpt-6-astra', api: 'openai-codex-responses' };
+  let model = { provider: 'openai', id: 'gpt-6-astra', api: 'openai-responses' };
   const controls = { gitError: false, setModelError: false, treeCancel: false, treeTamper: false, thinkingClamp: false,
     missingModel: false, modelThinking: undefined, gitDelay: undefined, modelDelay: undefined, treeDelay: undefined };
-  controls.available = ['openai-codex/gpt-6-astra', 'openai-codex/gpt-6-sol', 'openai-codex/gpt-6.1-sol',
-    'openai-codex/gpt-6.1-terra', 'openai-codex/gpt-6-luna', 'openai/gpt-6.1-terra',
+  controls.available = ['openai/gpt-6-astra', 'openai/gpt-6-sol', 'openai/gpt-6.1-sol',
+    'openai/gpt-6.1-terra', 'openai/gpt-6-luna', 'openai/gpt-6.1-terra',
     'claude-code/claude-opus-5-5', 'claude-code/claude-sonnet-5', 'claude-code/claude-sonnet-5-5',
     'claude-code/claude-haiku-5-5', 'claude-code/default'];
   const catalogModel = (provider, id) => ({ provider, id,
     api: provider === 'claude-code' ? 'claude-code-stream-json'
-      : provider === 'anthropic' ? 'anthropic-messages' : 'openai-codex-responses' });
+      : provider === 'anthropic' ? 'anthropic-messages' : 'openai-responses' });
   const append = (e) => { const row = { ...structuredClone(e), id: String(++id), parentId: leaf }; entries.push(row); leaf = row.id; return row.id; };
   const sm = nativeSm ?? {
     getSessionId: () => 'test-session', getSessionFile: () => '/local/test-session.jsonl', getLeafId: () => leaf,
@@ -65,9 +65,11 @@ export function handoffHarness({ sm: nativeSm, navigate: nativeNavigate } = {}) 
     }
     return result;
   }
+  let activeTools = [];
   const pi = {
     on: (name, fn) => handlers.set(name, [...(handlers.get(name) ?? []), fn]),
     registerCommand: (name, def) => commands.set(name, def), registerTool: def => tools.set(def.name, def),
+    getActiveTools: () => [...activeTools], setActiveTools: names => { activeTools = [...names]; },
     appendEntry: (type, data) => sm.appendCustomEntry(type, structuredClone(data)),
     setLabel: (target, label) => sm.appendLabelChange(target, label),
     getThinkingLevel: () => thinking,

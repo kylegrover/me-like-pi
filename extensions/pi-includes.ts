@@ -7,22 +7,15 @@
 // global one) is dropped, so it isn't in the prompt twice.
 import { hostname } from "node:os";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { currentVars, duplicateIndexes, expandIncludes, isAgentDirFile, type Expansion } from "./lib/context-include.ts";
+import { currentVars, expandGlobalContext, type Expansion } from "./lib/context-include.ts";
 
 export default function includes(pi: ExtensionAPI) {
   const vars = currentVars(process.platform, hostname());
   let last: Expansion | undefined;
 
   pi.on("before_agent_start", (event) => {
-    const files = event.systemPromptOptions.contextFiles;
-    for (const i of duplicateIndexes(files).reverse()) files.splice(i, 1);
-    const index = files.findIndex(f => isAgentDirFile(f.path, getAgentDir()));
-    if (index < 0) { last = undefined; return; }
-    last = expandIncludes([files[index]!], vars);
-    const present = new Set(files.map(f => f.path));
     // Same files in the same order every turn, so the prompt stays cache-stable.
-    const add = last.included.filter(f => !present.has(f.path));
-    files.splice(index + 1, 0, ...add);
+    last = expandGlobalContext(event.systemPromptOptions.contextFiles, getAgentDir(), vars);
   });
 
   pi.registerCommand("includes", {

@@ -1,6 +1,9 @@
-// Search-only Codex Responses client. No package config, browser actions, or provider fallback.
-export const CODEX_SEARCH_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses";
-export const SEARCH_MODEL = "gpt-6-luna"; // Explicit pilot choice; live support not yet verified.
+// Search-only OpenAI Responses client on the `openai` login (Sign in with ChatGPT, the
+// subscription). No package config, browser actions, or provider fallback.
+// Verified live 11-15 on the Mac: hosted web_search with these exact fields, gpt-6-luna.
+export const SEARCH_ENDPOINT = "https://api.openai.com/v1/responses";
+export const SEARCH_PROVIDER = "openai";
+export const SEARCH_MODEL = "gpt-6-luna"; // Smaller models (e.g. gpt-5.4-mini) are refused for ChatGPT accounts.
 export const MAX_QUERIES = 3;
 export const MAX_QUERY_CHARS = 240;
 export const MAX_STREAM_BYTES = 128 * 1024;
@@ -9,16 +12,6 @@ export const TIMEOUT_MS = 60_000;
 
 type Fetcher = typeof fetch;
 
-/** ChatGPT account ID from a Codex OAuth access token (JWT claim). */
-export function accountIdFromToken(token: string): string | undefined {
-  const parts = token.split(".");
-  if (parts.length !== 3) return undefined;
-  try {
-    const value = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"));
-    const id = value?.["https://api.openai.com/auth"]?.chatgpt_account_id;
-    return typeof id === "string" && id.length > 0 ? id : undefined;
-  } catch { return undefined; }
-}
 export type SearchResult = {
   text: string;
   citations: { title: string; url: string }[];
@@ -43,19 +36,18 @@ function mergeSignal(signal: AbortSignal | undefined, timeoutMs: number) {
   return AbortSignal.any(signal ? [timer, signal] : [timer]);
 }
 
-/** One bounded hosted search. Each query is its own Codex request. */
-export async function searchCodex(query: string, token: string, accountId: string,
+/** One bounded hosted search. Each query is its own Responses request. */
+export async function searchCodex(query: string, token: string,
   signal?: AbortSignal, fetcher: Fetcher = fetch, timeoutMs = TIMEOUT_MS): Promise<SearchResult> {
   if (!query.trim() || query.length > MAX_QUERY_CHARS) throw new Error("Invalid search query length");
-  if (!token || !accountId) throw new Error("Codex authentication unavailable");
+  if (!token) throw new Error("OpenAI authentication unavailable");
   const combined = mergeSignal(signal, timeoutMs);
   if (combined.aborted) throw combined.reason;
-  // Do not follow any redirect with credential-bearing headers, even within chatgpt.com.
-  const response = await fetcher(CODEX_SEARCH_ENDPOINT, {
+  // Do not follow any redirect with credential-bearing headers, even within api.openai.com.
+  const response = await fetcher(SEARCH_ENDPOINT, {
     method: "POST", redirect: "manual", signal: combined,
     headers: {
-      authorization: `Bearer ${token}`, "chatgpt-account-id": accountId,
-      originator: "codex_cli_rs", accept: "text/event-stream", "content-type": "application/json",
+      authorization: `Bearer ${token}`, accept: "text/event-stream", "content-type": "application/json",
     },
     body: JSON.stringify({
       model: SEARCH_MODEL,

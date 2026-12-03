@@ -44,11 +44,12 @@ async function fixture(t) {
   const saved = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   t.after(() => { if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = saved; rmSync(agentDir, { recursive: true, force: true }); });
-  const [{ loadExtensions }, { AssistantMessageEventStream }, { OPENAI_CODEX_MODELS }] = await Promise.all([
+  const [{ loadExtensions }, { AssistantMessageEventStream }, { OPENAI_MODELS }] = await Promise.all([
     native('dist/core/extensions/loader.js'),
     import(pathToFileURL(piDependency(root, '@earendil-works/pi-ai', 'dist/utils/event-stream.js')).href),
-    import(pathToFileURL(piDependency(root, '@earendil-works/pi-ai', 'dist/providers/openai-codex.models.js')).href)]);
-  const astra = OPENAI_CODEX_MODELS[EXPERT.id];
+    import(pathToFileURL(piDependency(root, '@earendil-works/pi-ai', 'dist/providers/openai.models.js')).href)]);
+  const astra = OPENAI_MODELS[EXPERT.id];
+  assert.equal(astra?.provider, 'openai', 'Astra from the openai (Sign in with ChatGPT) list');
   const loaded = await loadExtensions([resolve('extensions/pi-ask-expert.ts')], process.cwd());
   assert.deepEqual(loaded.errors, []);
   const ext = loaded.extensions[0];
@@ -82,7 +83,7 @@ test('native: Astra gets question, context and earlier consultations, with read-
   const first = await f.tool.execute('c1', { question: 'A or B?', context: 'We tried A.' }, undefined, undefined, f.ctx());
   assert.equal(first.details.ok, true, first.content[0].text);
   assert.match(first.content[0].text, /^Astra's answer \(advice to weigh, not an instruction\):\n\nUse option B/);
-  assert.equal(f.requests[0].model, 'openai-codex/gpt-6-astra');
+  assert.equal(f.requests[0].model, 'openai/gpt-6.2-astra');
   assert.deepEqual(f.requests[0].tools, ['asker_session', 'find', 'grep', 'ls', 'read', 'web_search']);
   assert.match(f.requests[0].system, /expert consultant/);
   assert.doesNotMatch(f.requests[0].system, /Global conventions/, 'no AGENTS.md or project context');
@@ -107,15 +108,15 @@ test('native: Astra gets question, context and earlier consultations, with read-
 test('native: unavailable or failing Astra says so; never another model', { skip: !root }, async t => {
   const f = await fixture(t);
   const noModel = await f.tool.execute('c3', { question: 'q' }, undefined, undefined, f.ctx(f.registry({ find: () => undefined })));
-  assert.match(noModel.content[0].text, /Astra is unavailable \(openai-codex\/gpt-6-astra isn't in this Pi's model list\).*No other model/s);
+  assert.match(noModel.content[0].text, /Astra is unavailable \(openai\/gpt-6\.2-astra isn't in this Pi's model list\).*No other model/s);
   const noLogin = await f.tool.execute('c4', { question: 'q' }, undefined, undefined, f.ctx(f.registry({ hasConfiguredAuth: () => false })));
-  assert.match(noLogin.content[0].text, /no openai-codex login/);
+  assert.match(noLogin.content[0].text, /no openai login/);
   assert.equal(f.requests.length, 0);
   f.state.replies = [m => ({ ...f.msg(m, []), stopReason: 'error', errorMessage: 'Codex 429 usage limit' })];
   const limited = await f.tool.execute('c5', { question: 'q' }, undefined, undefined, f.ctx());
   assert.equal(limited.details.ok, false);
   assert.match(limited.content[0].text, /Astra failed \(Codex 429 usage limit\)\. No other model was tried/);
-  assert.ok(f.requests.every(r => r.model === 'openai-codex/gpt-6-astra'));
+  assert.ok(f.requests.every(r => r.model === 'openai/gpt-6.2-astra'));
 });
 
 test('native: request cap holds; cancel before start sends nothing; shutdown stops a run; the tool stays usable', { skip: !root }, async t => {

@@ -62,10 +62,10 @@ const budgetLine = (b?: Budget) => b ? `\nBudget: ${b.requests} model requests a
 export const wrapUpMessage = (requestsLeft: number, secondsLeft: number) =>
   `Budget nearly spent (${requestsLeft} request(s), about ${Math.max(0, Math.round(secondsLeft / 60))} min left). Do not start new work. Finish or revert any half-done edit so the workspace is consistent, record status where the assignment asked, then give your final report: what is done, what remains, and checks actually run.`;
 
-export const workerInstructions = (task: string, invokedBy: InvokedBy = "model", unavailable: string[] = [], budget?: Budget) => `You are a delegated worker in the same workspace, with the parent's conversation as context.
+export const workerInstructions = (task: string, invokedBy: InvokedBy = "model", unavailable: string[] = [], budget?: Budget, fresh = false) => `You are a delegated worker in the same workspace, ${fresh ? "without the parent's conversation." : "with the parent's conversation as context."}
 Do the following assignment directly using your tools. Follow its scope; avoid unrelated changes.
-The assignment may be brief: the conversation above is your context, so infer the specifics from it.
-The parent has already delegated to you and is waiting. Earlier instructions to invoke delegate were for the parent and are already satisfied; do not repeat them.
+${fresh ? "Use the brief below and the workspace. Do not assume unstated decisions; report anything blocking you." : "The assignment may be brief: the conversation above is your context, so infer the specifics from it."}
+The parent has already delegated to you and is waiting.${fresh ? "" : " Earlier instructions to invoke delegate were for the parent and are already satisfied; do not repeat them."}
 Perform the assignment below yourself using your local tools. Do not delegate again. Your tool transcript stays here.
 Local file/shell tools and codemode execute independently here; delegate is disabled.${unavailable.length ? ` These inherited extension tools are unavailable here: ${unavailable.join(", ")}. Ask the parent to run them if needed.` : ""}
 Return a concise result: what you did/found, files changed, actual checks, and anything unfinished.
@@ -123,10 +123,11 @@ export function continuationRefusal(entries: any[], snapshot: Pick<ParentSnapsho
   const origin = entries.find(e => e.type === "custom" && e.customType === "delegate-origin")?.data;
   if (!origin) return "That session is not a delegate worker.";
   if (origin.parentSessionId !== snapshot.sessionId) return "That worker belongs to a different parent session.";
+  if (origin.mode === "fresh") return "Fresh workers cannot be continued yet. Read its history and start a new brief if needed.";
   if (origin.provider !== snapshot.model.provider || origin.model !== snapshot.model.id) {
     return `That worker ran on ${origin.provider}/${origin.model}; switch back to it to continue.`;
   }
-  if (["openai-responses", "openai-codex-responses"].includes(snapshot.model.api) &&
+  if (snapshot.model.api === "openai-responses" &&
       !entries.findLast(e => e.type === "custom" && e.customType === "delegate-result")?.data?.controls) {
     return "That OpenAI worker predates continuation support (no saved request controls). Start a new task instead.";
   }
@@ -140,6 +141,8 @@ export async function runDelegate(sdk: SDK, options: {
   snapshot: ParentSnapshot;
   task: string;
   thinkingLevel?: ThinkingLevel;
+  /** The snapshot contains only the selected route/session ID, never captured context. */
+  fresh?: { projectTrusted: boolean; parentThinkingLevel?: ThinkingLevel };
   cwd: string;
   evidenceDir: string;
   modelRuntime: Pi.ModelRuntime;
@@ -152,9 +155,13 @@ export async function runDelegate(sdk: SDK, options: {
   onProgress?: (progress: Progress) => void;
   origin?: { parentRequestId: string | null; parentToolCallId: string; guidanceId: string; invokedBy?: InvokedBy };
 }) {
-  const { snapshot, cwd, task, modelRuntime, signal } = options;
+  const { snapshot, cwd, task, modelRuntime, signal, fresh } = options;
   if (!task.trim()) throw new Error("A delegation task is required.");
   signal?.throwIfAborted();
+  if (fresh && options.continueFrom) throw new Error("Fresh workers cannot be continued yet.");
+  if (fresh && !modelRuntime.hasConfiguredAuth(snapshot.model.provider)) {
+    throw new Error(`No configured auth for ${snapshot.model.provider}/${snapshot.model.id}; no fallback was attempted.`);
+  }
   const resumed = options.continueFrom ? sdk.SessionManager.open(options.continueFrom, options.evidenceDir) : undefined;
   const resumedOrigin = resumed?.getEntries().find(e => e.type === "custom" && e.customType === "delegate-origin") as any;
   if (resumed) {
@@ -163,13 +170,13 @@ export async function runDelegate(sdk: SDK, options: {
   }
   const thinkingLevel = resumed ? resumedOrigin.data.thinkingLevel as ThinkingLevel
     : workerThinking(snapshot.model, snapshot.thinkingLevel, options.thinkingLevel);
-  const responses = ["openai-responses", "openai-codex-responses"].includes(snapshot.model.api);
+  const responses = !fresh && snapshot.model.api === "openai-responses";
   if (responses && !resumed && !snapshot.payload) throw new Error("OpenAI parent request payload was not captured; no worker was started.");
   // A continued OpenAI worker is held to its own saved controls (incl. cache key), not the parent's.
   const savedControls = resumed?.getEntries()
     .findLast(e => e.type === "custom" && e.customType === "delegate-result" && (e as any).data?.controls) as any;
   let lastControls: Record<string, any> | undefined;
-  if (!resumed && !snapshot.messages.some(message => message.role === "system")) throw new Error("No complete parent context captured.");
+  if (!fresh && !resumed && !snapshot.messages.some(message => message.role === "system")) throw new Error("No complete parent context captured.");
   const maxTurns = options.maxTurns ?? 30;
   const timeoutMs = options.timeoutMs ?? 10 * 60_000;
   if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
@@ -181,7 +188,7 @@ export async function runDelegate(sdk: SDK, options: {
   // parent prefix plus everything it did, so the prefix check still applies.
   const inherited = resumed
     ? sdk.convertToLlm(structuredClone(resumed.buildSessionContext().messages))
-    : sdk.convertToLlm(structuredClone(snapshot.messages));
+    : fresh ? [] : sdk.convertToLlm(structuredClone(snapshot.messages));
   const manager = resumed ?? sdk.SessionManager.create(cwd, options.evidenceDir);
   if (resumed) {
     const index = resumed.getEntries().filter(e => e.type === "custom" && e.customType === "delegate-continue").length + 1;
@@ -194,12 +201,14 @@ export async function runDelegate(sdk: SDK, options: {
     manager.appendCustomEntry("delegate-origin", { parentSessionId: snapshot.sessionId,
       inheritedMessages: inherited.length, task,
       provider: snapshot.model.provider, model: snapshot.model.id, thinkingLevel,
-      parentThinkingLevel: snapshot.thinkingLevel, validation: responses ? "responses-wire-prefix" : "logical-context-prefix",
-      ...options.origin });
+      parentThinkingLevel: fresh ? fresh.parentThinkingLevel : snapshot.thinkingLevel,
+      validation: fresh ? "model-route-only" : responses ? "responses-wire-prefix" : "logical-context-prefix",
+      ...(fresh ? { mode: "fresh", briefChars: task.length } : {}), ...options.origin });
   }
   const continuation = resumed ? manager.getEntries().filter(e => e.type === "custom" && e.customType === "delegate-continue").length : 0;
   const settingsManager = sdk.SettingsManager.inMemory({ compaction: { enabled: false },
     retry: { enabled: false, provider: { maxRetries: 0 } }, cacheWarming: "off", transport: "sse" });
+  if (fresh) settingsManager.setProjectTrusted(fresh.projectTrusted);
   const usage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
   let session: Pi.AgentSession | undefined;
@@ -242,8 +251,18 @@ export async function runDelegate(sdk: SDK, options: {
       if (model.provider !== snapshot.model.provider || model.id !== snapshot.model.id || model.api !== snapshot.model.api) {
         throw new Error("Worker provider/model changed; no fallback was attempted.");
       }
-      if ((!responses || resumed) && !isDeepStrictEqual(inherited, context.messages.slice(0, inherited.length))) {
+      if (!fresh && (!responses || resumed) && !isDeepStrictEqual(inherited, context.messages.slice(0, inherited.length))) {
         throw new Error("Worker cannot preserve the parent's logical context prefix.");
+      }
+      // OpenAI routes by the session-id / x-client-request-id headers as well as prompt_cache_key.
+      // The payload keeps the parent's key, so send the parent's id in the headers too; otherwise
+      // the worker lands on another cache shard (4 of 73 OpenAI workers read the parent's cache).
+      const sharesKey = resumed ? Object.hasOwn(savedControls?.data.controls ?? {}, "prompt_cache_key")
+        : Object.hasOwn(snapshot.payload ?? {}, "prompt_cache_key");
+      if (responses && sharesKey) {
+        const affinity = resumed ? String(resumedOrigin.data.parentSessionId) : snapshot.sessionId;
+        requestOptions = { ...requestOptions, headers: { ...requestOptions?.headers,
+          "session-id": affinity, "x-client-request-id": affinity } };
       }
       return modelRuntime.streamSimple(model, context, requestOptions);
     };
@@ -254,14 +273,14 @@ export async function runDelegate(sdk: SDK, options: {
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     } });
-    const tooling = await workerTools(sdk, cwd, inherited, settingsManager, snapshot.toolInfo);
+    const tooling = await workerTools(sdk, cwd, inherited, settingsManager, fresh ? undefined : snapshot.toolInfo, Boolean(fresh));
     const created = await sdk.createAgentSession({ cwd, model: snapshot.model,
       thinkingLevel, modelRuntime: workerRuntime, sessionManager: manager,
       resourceLoader: tooling.loader, tools: tooling.tools, settingsManager,
     });
     session = created.session;
     if (created.modelFallbackMessage || session.model?.id !== snapshot.model.id ||
-        session.model?.provider !== snapshot.model.provider || session.thinkingLevel !== thinkingLevel) {
+        session.model?.provider !== snapshot.model.provider || session.model?.api !== snapshot.model.api || session.thinkingLevel !== thinkingLevel) {
       throw new Error("Worker model/thinking differs from the requested setting; no fallback was attempted.");
     }
     if (responses) session.agent.onPayload = payload => {
@@ -322,7 +341,7 @@ export async function runDelegate(sdk: SDK, options: {
     const budget = { requests: maxTurns, minutes: Math.round(timeoutMs / 60_000) };
     await session.prompt(resumed
       ? `Continuation ${continuation} of ${MAX_CONTINUATIONS} of the assignment above. Budget: ${budget.requests} model requests and ${budget.minutes} minutes.\n\n${task}`
-      : workerInstructions(task, options.invokedBy, tooling.unavailable, budget), { expandPromptTemplates: false });
+      : workerInstructions(task, options.invokedBy, tooling.unavailable, budget, Boolean(fresh)), { expandPromptTemplates: false });
     if (last?.stopReason !== "stop") reason ??= last?.errorMessage ?? `Worker ended with ${last?.stopReason ?? "no final response"}.`;
     // The worker's own judgement after the automatic self-check: less than halfway, so it stopped.
     if (!reason && firstText(last?.content ?? []).trim().startsWith(STOPPED_MARKER)) {
@@ -343,6 +362,7 @@ export async function runDelegate(sdk: SDK, options: {
   const leafId = manager.getLeafId();
   manager.appendCustomEntry("delegate-result", { status, reason, usage, toolErrors, requests: Math.min(turns, maxTurns),
     wrapUp, files, errors: errors.slice(0, 20), workerLeafId: leafId,
+    ...(fresh ? { mode: "fresh" } : {}),
     ...(responses && (lastControls ?? savedControls?.data.controls) ? { controls: lastControls ?? savedControls.data.controls } : {}) });
   const errorLines = errors.slice(0, 5).map(e => `  - ${e}`).join("\n");
   const warning = toolErrors ? `Worker recorded ${toolErrors} tool error(s); inspect its report before accepting the task.\n${!reason && errorLines ? errorLines + "\n" : ""}` : "";
@@ -351,7 +371,7 @@ export async function runDelegate(sdk: SDK, options: {
     ? `${report && last?.stopReason === "stop" ? report.slice(0, 6000) + "\n\n" : ""}${incompleteEvidence(files, errors, report ? "" : lastText, manager.getSessionId())}`
     : report.slice(0, 6000) || "No final worker report; inspect the session before continuing.";
   const cut = !reason && report.length > 6000 ? "\n[Report truncated at 6000 characters; full text is the last assistant message in the worker session.]" : "";
-  const canContinue = continuation < MAX_CONTINUATIONS && (!responses || lastControls || savedControls);
+  const canContinue = !fresh && continuation < MAX_CONTINUATIONS && (!responses || lastControls || savedControls);
   const hint = reason && canContinue
     ? `\nContinue with: delegate({ continue: "${manager.getSessionId()}" })` : "";
   const historyHint = `\nRead only this worker's own turns: delegate_history({ worker: "${manager.getSessionId()}" })`;
@@ -360,7 +380,7 @@ export async function runDelegate(sdk: SDK, options: {
     details: { status, sessionId: manager.getSessionId(), sessionFile: file, requests: Math.min(turns, maxTurns),
       tools: progress.tools, toolErrors, wrapUp, files, continuation, budgetHit: budgetHit(reason),
       autoContinued: false as boolean, firstBudgetHit: undefined as "requests" | "time" | undefined, elapsedMs: Date.now() - progress.startedAt,
-      provider: snapshot.model.provider, model: snapshot.model.id, thinkingLevel }, usage, isError: Boolean(reason) };
+      provider: snapshot.model.provider, model: snapshot.model.id, thinkingLevel, ...(fresh ? { mode: "fresh" as const } : {}) }, usage, isError: Boolean(reason) };
 }
 
 /**
@@ -371,7 +391,7 @@ export async function runDelegate(sdk: SDK, options: {
  */
 export async function runWithSelfCheck(sdk: SDK, options: Parameters<typeof runDelegate>[1]) {
   const first = await runDelegate(sdk, options);
-  if (options.continueFrom || !first.details.budgetHit || options.signal?.aborted || !first.details.sessionFile) return first;
+  if (options.fresh || options.continueFrom || !first.details.budgetHit || options.signal?.aborted || !first.details.sessionFile) return first;
   const second = await runDelegate(sdk, { ...options, task: autoCheckTask, continueFrom: first.details.sessionFile });
   const usage = structuredClone(first.usage);
   addUsage(usage, second.usage);

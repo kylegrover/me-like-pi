@@ -98,6 +98,9 @@ test('same-model signatures survive and dangling calls would be synthesized unle
   assert.ok(!foreign.input.some(item => item.id === 'rs_synthetic'));
 });
 
+// The prompt: `instructions` on some Responses APIs, developer/system items in `input` on OpenAI's.
+const promptOf = body => body.instructions ?? JSON.stringify(body.input.filter(i => !i.type && (i.role === 'developer' || i.role === 'system')));
+
 test('SDK child restores native entries, appends loadout changes, and ignores direct state injection', { skip: !root }, async () => {
   const n = await native, parent = n.SessionManager.inMemory(process.cwd());
   for (const m of syntheticTranscript(n.models[0])) parent.appendMessage(m);
@@ -116,7 +119,12 @@ test('SDK child restores native entries, appends loadout changes, and ignores di
     assert.doesNotMatch(JSON.stringify(request.context), /UNPERSISTED_INJECTION/);
     const parentBody = await n.capture(n.models[0], n.convertToLlm(parent.buildSessionContext().messages));
     const childBody = await n.capture(n.models[0], request.context.messages);
-    assert.deepEqual(childBody.input.slice(0, parentBody.input.length), parentBody.input);
+    // OpenAI ends every request with a configuration_update item; the cached prefix is what precedes it.
+    const conversation = input => input.filter(i => i.type !== 'configuration_update');
+    const parentInput = conversation(parentBody.input);
+    assert.deepEqual(conversation(childBody.input).slice(0, parentInput.length), parentInput);
+    // On OpenAI the prompt is in `input` (the child appends a prompt update after it), so the
+    // prefix check above covers it; `instructions` is compared where an API uses it.
     assert.equal(childBody.instructions, parentBody.instructions);
     assert.equal(parent.getLeafId(), leaf);
     assert.equal(parent.getSessionFile(), undefined);
@@ -157,7 +165,7 @@ for (const mode of ['forced-prompt', 'context-copy']) {
     try {
       await h.session.prompt('Update notes.', { expandPromptTemplates: false });
       const after = await n.capture(model, h.requests[0].context.messages);
-      assert.notEqual(before.instructions, after.instructions);
+      assert.notEqual(promptOf(before), promptOf(after));
       assert.ok(h.requests[0].context.messages.filter(m => m.role === 'system').length === 1);
     } finally { h.session.dispose(); }
   });

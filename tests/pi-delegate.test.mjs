@@ -27,7 +27,7 @@ test('shared payload changes only affinity and rejects context/control drift', (
 });
 
 async function setup(t, replies, extra = {}) {
-  const n = await native, model = extra.model ?? n.models[1];
+  const n = await native, model = extra.model ?? n.models[0];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-delegate-v1-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const cwd = path.join(dir, 'workspace');
@@ -44,7 +44,7 @@ async function setup(t, replies, extra = {}) {
     sdk.createBashToolDefinition(cwd), sdk.createWriteToolDefinition(cwd)];
   messages[0].toolsAdded = [...definitions.map(n.toToolDeclaration), messages[0].toolsAdded.find(t => t.name === 'delegate')];
   messages[3].toolsAdded = [n.toToolDeclaration(sdk.createFindToolDefinition(cwd))];
-  const responses = ['openai-responses', 'openai-codex-responses'].includes(model.api);
+  const responses = model.api === 'openai-responses';
   const snapshot = { sessionId: 'parent-owner', model, thinkingLevel: extra.thinkingLevel ?? 'medium', messages,
     payload: responses ? await n.capture(model, messages, 'parent-affinity', true) : undefined };
   const requests = [];
@@ -55,16 +55,16 @@ async function setup(t, replies, extra = {}) {
       assert.equal(options.maxRetries, 0, 'provider retries disabled by the real SDK settings');
       assert.equal(options.transport, 'sse');
       // Actual provider serialization, fake subscription-shaped credentials, no transport.
-      const payload = responses ? await n.capture(selected, context.messages, options.sessionId, true,
+      const payload = selected.api === 'openai-responses' ? await n.capture(selected, context.messages, options.sessionId, true,
         { reasoningEffort: options.reasoning }) : undefined;
       // Custom providers such as pi-claude-code may omit onPayload completely.
-      const effective = responses ? await options.onPayload(payload) : undefined;
+      const effective = payload ? (await options.onPayload?.(payload)) ?? payload : undefined;
       requests.push({ payload: effective, sessionId: options.sessionId, context: structuredClone(context),
-        reasoning: options.reasoning });
+        reasoning: options.reasoning, model: selected, headers: options.headers });
       await extra.beforeReply?.(requests.length);
       const stream = new AssistantMessageEventStream();
       const content = replies.shift();
-      const response = syntheticAssistant(model, content ?? [{ type: 'text', text: 'Updated notes.md. Checked content; no tests run.' }],
+      const response = syntheticAssistant(selected, content ?? [{ type: 'text', text: 'Updated notes.md. Checked content; no tests run.' }],
         content?.some(c => c.type === 'toolCall') ? 'toolUse' : 'stop');
       response.usage.input = 7;
       response.usage.output = 3;
@@ -117,8 +117,8 @@ test('native OpenAI worker selects supported effort, retains prefix/affinity and
   for (const thinkingLevel of ['low', 'high', 'off']) {
     // Installed Astra disallows off; exercise the serializer's supported-off path
     // with explicit fixture capabilities rather than claiming Astra supports it.
-    const model = thinkingLevel === 'off' ? { ...n.models[1],
-      thinkingLevelMap: { ...n.models[1].thinkingLevelMap, off: 'none' } } : n.models[1];
+    const model = thinkingLevel === 'off' ? { ...n.models[0],
+      thinkingLevelMap: { ...n.models[0].thinkingLevelMap, off: 'none' } } : n.models[0];
     const f = await setup(t, [], { model });
     const result = await f.run({ thinkingLevel });
     assert.equal(result.isError, false, result.content[0].text);
@@ -126,6 +126,9 @@ test('native OpenAI worker selects supported effort, retains prefix/affinity and
     assert.equal(f.requests.length, 1);
     assert.equal(f.requests[0].reasoning, thinkingLevel === 'off' ? undefined : thinkingLevel);
     assert.equal(f.requests[0].payload.prompt_cache_key, 'parent-affinity');
+    // OpenAI also routes by these headers; the worker's own session id sent its requests elsewhere.
+    assert.equal(f.requests[0].headers['session-id'], 'parent-owner');
+    assert.equal(f.requests[0].headers['x-client-request-id'], 'parent-owner');
     assert.deepEqual(f.requests[0].payload.input.slice(0, f.snapshot.payload.input.length), f.snapshot.payload.input);
     const saved = f.n.SessionManager.open(result.details.sessionFile).getBranch();
     assert.equal(saved.find(e => e.customType === 'delegate-origin').data.thinkingLevel, thinkingLevel);
@@ -134,7 +137,7 @@ test('native OpenAI worker selects supported effort, retains prefix/affinity and
   const off = await unsupported.run({ thinkingLevel: 'off' });
   assert.equal(off.isError, true, 'installed Astra must not silently clamp off');
   assert.equal(unsupported.requests.length, 0);
-  const f = await setup(t, [], { model: { ...n.models[1], reasoning: false } });
+  const f = await setup(t, [], { model: { ...n.models[0], reasoning: false } });
   const result = await f.run({ thinkingLevel: 'high' });
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /requested setting/);
@@ -296,7 +299,9 @@ test('native Claude parent context hooks capture a matching delegate without bef
   const extension = loaded.extensions[0], audit = [];
   loaded.runtime.getAllTools = () => [];
   loaded.runtime.appendEntry = (type, data) => audit.push(data);
-  loaded.runtime.getActiveTools = () => ['delegate'];
+  let activeTools = ['delegate'];
+  loaded.runtime.getActiveTools = () => [...activeTools];
+  loaded.runtime.setActiveTools = names => { activeTools = [...names]; };
   const tool = extension.tools.get('delegate').definition;
   const { validateToolArguments } = await f.n.ai('utils/validation.js');
   assert.deepEqual(validateToolArguments(tool, { id: 'test', name: 'delegate',
@@ -410,8 +415,11 @@ test('native loader registers the active-model tool; actual parent hooks dispatc
   const auditEntries = [];
   loaded.runtime.getAllTools = () => [];
   loaded.runtime.appendEntry = (customType, data) => auditEntries.push({ customType, data });
-  loaded.runtime.getActiveTools = () => ['delegate'];
+  let activeTools = ['delegate'];
+  loaded.runtime.getActiveTools = () => [...activeTools];
+  loaded.runtime.setActiveTools = names => { activeTools = [...names]; };
   assert.deepEqual([...extension.tools.keys()], ['delegate', 'delegate_history']);
+  assert.equal(extension.tools.get('delegate_history').definition.defaultActive, false, 'history tool starts inactive (not sent)');
   const tool = extension.tools.get('delegate').definition;
   assert.equal(tool.executionMode, 'sequential');
   assert.equal(tool.exposure, 'model-only');
@@ -435,9 +443,21 @@ test('native loader registers the active-model tool; actual parent hooks dispatc
   await emit('before_provider_request', { payload: f.snapshot.payload });
   await emit('message_end', { message: syntheticAssistant(f.snapshot.model,
     [{ type: 'toolCall', id: 'call_dispatch', name: 'delegate', arguments: { task: 'Do it' } }], 'toolUse') });
+  assert.ok(!activeTools.includes('delegate_history'), 'not active before any worker');
   const result = await tool.execute('call_dispatch', { task: 'Do it' }, undefined, undefined, ctx);
   assert.equal(result.isError, false, result.content[0].text);
+  assert.ok(activeTools.includes('delegate_history'), 'switched on after the first worker');
+  assert.ok(activeTools.includes('delegate'), 'other active tools kept');
   assert.match(result.details.sessionFile, /delegates/);
+  activeTools = ['delegate'];
+  const resumed = { ...ctx, sessionManager: { ...ctx.sessionManager, getEntries: () => [
+    { type: 'custom', customType: 'delegate-audit', data: { kind: 'outcome', workerSessionFile: result.details.sessionFile } }] } };
+  for (const handler of extension.handlers.get('session_start') ?? []) await handler({}, resumed);
+  assert.ok(activeTools.includes('delegate_history'), 'switched on at start when the session already has a worker');
+  activeTools = ['delegate'];
+  for (const handler of extension.handlers.get('session_start') ?? []) await handler({}, { ...ctx, sessionManager: { ...ctx.sessionManager, getEntries: () => [] } });
+  assert.deepEqual(activeTools, ['delegate'], 'a session without workers leaves it off');
+  activeTools = ['delegate', 'delegate_history'];
   assert.doesNotMatch(JSON.stringify(f.requests[0].context), /call_dispatch|No result provided|delegate-audit/);
   const config = auditEntries.find(e => e.data.kind === 'configuration').data;
   const request = auditEntries.find(e => e.data.kind === 'request').data;
@@ -459,9 +479,9 @@ test('native loader registers the active-model tool; actual parent hooks dispatc
   await emit('before_provider_request', { payload: f.snapshot.payload });
   await emit('message_end', { message: syntheticAssistant(f.snapshot.model,
     [{ type: 'text', text: 'Private direct answer without delegation.' }]) });
-  const direct = auditEntries.filter(e => e.data.kind === 'response').at(-1).data;
-  assert.deepEqual(direct.calls, []);
-  assert.notEqual(direct.requestId, request.requestId);
+  // A reply that doesn't delegate writes no request or response entry (they were ~26k a week).
+  assert.equal(auditEntries.filter(e => e.data.kind === 'response').length, 1);
+  assert.equal(auditEntries.filter(e => e.data.kind === 'request').length, 1);
   assert.doesNotMatch(JSON.stringify(auditEntries), /Private direct answer/);
   let entered, release;
   const started = new Promise(resolve => { entered = resolve; });
@@ -502,7 +522,9 @@ test('/do forks the idle parent: extends the last request, verbatim task, no tur
   let thinking = 'medium', idle = true, input;
   loaded.runtime.getAllTools = () => [];
   loaded.runtime.appendEntry = (type, data) => audit.push(data);
-  loaded.runtime.getActiveTools = () => ['delegate'];
+  let activeTools = ['delegate'];
+  loaded.runtime.getActiveTools = () => [...activeTools];
+  loaded.runtime.setActiveTools = names => { activeTools = [...names]; };
   loaded.runtime.getThinkingLevel = () => thinking;
   loaded.runtime.sendMessage = (message, options) => sent.push({ message, options });
   const { ENV_AGENT_DIR } = await f.n.native('dist/config.js');
@@ -566,6 +588,122 @@ test('/do forks the idle parent: extends the last request, verbatim task, no tur
     assert.match(notices.at(-1), /No current parent request/);
   }
   assert.equal(f.requests.length, 2);
+});
+
+test('fresh runner: normal workspace instructions and codemode but no copied prefix, affinity, or delegate', { skip: !root }, async t => {
+  const f = await setup(t, [call('codemode', { code: `let nested; try { await tools.delegate({task: 'nested'}); nested = 'unexpected'; } catch (e) { nested = String(e); } text({ nested, visible: await tools.read({path: 'notes.md'}) });` }, 1)]);
+  const agentDir = path.join(f.dir, 'agent');
+  fs.mkdirSync(agentDir);
+  fs.writeFileSync(path.join(agentDir, 'AGENTS.md'), 'GLOBAL_RULE\n@included.md\n');
+  fs.writeFileSync(path.join(agentDir, 'included.md'), 'GLOBAL_INCLUDE_RULE\n');
+  fs.writeFileSync(path.join(f.cwd, 'AGENTS.md'), 'WORKSPACE_RULE\n');
+  const { ENV_AGENT_DIR } = await f.n.native('dist/config.js');
+  const previous = process.env[ENV_AGENT_DIR];
+  process.env[ENV_AGENT_DIR] = agentDir;
+  t.after(() => { if (previous === undefined) delete process.env[ENV_AGENT_DIR]; else process.env[ENV_AGENT_DIR] = previous; });
+  f.snapshot.messages.push({ role: 'user', content: 'PARENT_ONLY_SENTINEL', timestamp: 10 });
+  const task = 'Read notes.md for this FRESH_ONLY_BRIEF; report the current decision.';
+  const opts = { snapshot: { ...f.snapshot, payload: undefined }, task, fresh: { projectTrusted: true } };
+  const result = await f.run(opts);
+  assert.equal(result.details.status, 'completed', result.content[0].text);
+  assert.equal(result.details.mode, 'fresh');
+  assert.equal(f.requests.length, 2);
+  const [one, two] = f.requests;
+  const first = JSON.stringify(one.context);
+  assert.match(first, /GLOBAL_RULE/);
+  assert.match(first, /GLOBAL_INCLUDE_RULE/);
+  assert.match(first, /WORKSPACE_RULE/);
+  assert.match(first, /FRESH_ONLY_BRIEF/);
+  assert.match(first, /without the parent's conversation/);
+  assert.doesNotMatch(first, /PARENT_ONLY_SENTINEL|msg_synthetic/);
+  assert.notEqual(one.payload.prompt_cache_key, 'parent-affinity');
+  assert.ok(!f.n.getCurrentTools(one.context.messages).some(t => t.name === 'delegate'));
+  assert.match(JSON.stringify(two.context.messages.at(-1)), /old decision/);
+  assert.match(JSON.stringify(two.context.messages.at(-1)), /tools\.delegate does not exist/);
+  const saved = f.sdk.SessionManager.open(result.details.sessionFile).getEntries();
+  const origin = saved.find(e => e.customType === 'delegate-origin');
+  assert.equal(origin.data.inheritedMessages, 0);
+  assert.equal(origin.data.mode, 'fresh');
+  assert.equal(origin.data.briefChars, task.length);
+  assert.equal(origin.data.validation, 'model-route-only');
+  assert.equal(saved.find(e => e.customType === 'delegate-result').data.mode, 'fresh');
+  assert.doesNotMatch(JSON.stringify(saved), /PARENT_ONLY_SENTINEL|parent-affinity/);
+  await assert.rejects(f.run({ continueFrom: result.details.sessionFile }), /Fresh workers cannot be continued/);
+  f.runtime.hasConfiguredAuth = () => false;
+  await assert.rejects(f.run(opts), /No configured auth.*no fallback/);
+  assert.equal(f.requests.length, 2);
+});
+
+test('fresh command works idle without a snapshot; exact model and supported effort only', { skip: !root }, async t => {
+  const f = await setup(t, []);
+  const { loadExtensions } = await f.n.native('dist/core/extensions/loader.js');
+  const loaded = await loadExtensions([path.resolve('extensions/pi-delegate.ts')], f.cwd);
+  assert.deepEqual(loaded.errors, []);
+  const ext = loaded.extensions[0], sent = [], notices = [], audit = [];
+  const alternate = await claudeModel();
+  const ref = `${alternate.provider}/${alternate.id}`;
+  Object.assign(loaded.runtime, { getActiveTools: () => ['delegate'], setActiveTools: () => {}, getAllTools: () => [],
+    appendEntry: (_, data) => audit.push(data), sendMessage: (message, opts) => sent.push({ message, opts }) });
+  const { ENV_AGENT_DIR } = await f.n.native('dist/config.js');
+  const previous = process.env[ENV_AGENT_DIR];
+  process.env[ENV_AGENT_DIR] = path.join(f.dir, 'agent');
+  t.after(() => { if (previous === undefined) delete process.env[ENV_AGENT_DIR]; else process.env[ENV_AGENT_DIR] = previous; });
+  const ctx = { cwd: f.cwd, model: f.snapshot.model, thinkingLevel: 'medium', hasUI: false, isProjectTrusted: () => false,
+    isIdle: () => true, hasPendingMessages: () => false, ui: { notify: text => notices.push(text) },
+    sessionManager: { getSessionId: () => 'parent-owner', getLeafId: () => 'parent-leaf',
+      getBranch: () => [{ type: 'message', id: 'parent-leaf', message: { role: 'user', content: 'PARENT_SECRET' } }],
+      getEntries: () => audit.map(data => ({ type: 'custom', customType: 'delegate-audit', data })) },
+    modelRegistry: { find: (p, m) => [f.snapshot.model, alternate].find(x => x.provider === p && x.id === m),
+      getAvailable: () => [f.snapshot.model, alternate], hasConfiguredAuth: () => true, isUsingOAuth: () => true,
+      streamSimple: f.runtime.streamSimple } };
+  const run = args => ext.commands.get('do').handler(args, ctx);
+  await run('--fresh --model unknown/name Task');
+  assert.match(notices.at(-1), /Unknown model.*no fallback/);
+  await run('--fresh --model name Task');
+  assert.match(notices.at(-1), /exact provider\/model/);
+  await run('--fresh --model');
+  assert.match(notices.at(-1), /Missing value/);
+  ctx.modelRegistry.hasConfiguredAuth = model => model.id !== alternate.id;
+  await run(`--fresh --model ${ref} Task`);
+  assert.match(sent.pop().message.content, /No configured auth.*no fallback/);
+  ctx.modelRegistry.hasConfiguredAuth = () => true;
+  assert.equal(f.requests.length, 0);
+  await run(`--fresh --thinking low --model ${ref} -- Read notes.md.\nDo not edit.`);
+  assert.equal(f.requests.length, 1, sent[0]?.message.content);
+  assert.equal(f.requests[0].model.id, alternate.id);
+  assert.equal(f.requests[0].model.provider, alternate.provider);
+  assert.equal(f.requests[0].reasoning, 'low');
+  assert.doesNotMatch(JSON.stringify(f.requests[0].context), /PARENT_SECRET/);
+  assert.equal(sent[0].opts.triggerTurn, false);
+  assert.equal(sent[0].message.details.mode, 'fresh');
+  assert.match(sent[0].message.content, /Read notes\.md\.\nDo not edit\./);
+  assert.equal(audit.findLast(e => e.kind === 'outcome').workerModel, alternate.id);
+
+  const emit = async (name, event) => { for (const handler of ext.handlers.get(name) ?? []) await handler(event, ctx); };
+  const tool = ext.tools.get('delegate').definition;
+  const exec = (id, args) => tool.execute(id, args, undefined, undefined, ctx);
+  await assert.rejects(exec('fake', { fresh: true, task: 'brief' }), /No matching parent request/);
+  await emit('context_with_system', { messages: [{ role: 'user', content: 'PARENT_SECRET' }] });
+  await emit('message_end', { message: syntheticAssistant(ctx.model, call('delegate', {}, 2), 'toolUse') });
+  await assert.rejects(exec('call_2|fc_2', { fresh: true, task: 'brief', continue: 'last' }), /cannot be combined/);
+  await emit('message_end', { message: syntheticAssistant(ctx.model, call('delegate', {}, 3), 'toolUse') });
+  const result = await exec('call_3|fc_3', { fresh: true, task: 'Brief: summarize notes.md.' });
+  assert.equal(result.details.status, 'completed', result.content[0].text);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].reasoning, 'medium');
+  assert.equal(f.requests[1].model.id, ctx.model.id);
+  assert.doesNotMatch(JSON.stringify(f.requests[1].context), /PARENT_SECRET/);
+});
+
+test('fresh worker stops at its first budget without automatic or suggested continuation', { skip: !root }, async t => {
+  const f = await setup(t, [call('read', { path: 'notes.md' }, 1)]);
+  const result = await runWithSelfCheck(f.sdk, { snapshot: f.snapshot, cwd: f.cwd,
+    task: 'Read notes.md and report the decision.', evidenceDir: path.join(f.dir, 'evidence'),
+    modelRuntime: f.runtime, fresh: { projectTrusted: false }, maxTurns: 1 });
+  assert.equal(result.details.budgetHit, 'requests');
+  assert.equal(result.details.autoContinued, false);
+  assert.equal(f.requests.length, 1);
+  assert.doesNotMatch(result.content[0].text, /Continue with/);
 });
 
 test('delegate guidance tells the model the worker already has the whole conversation', { skip: !root }, async () => {

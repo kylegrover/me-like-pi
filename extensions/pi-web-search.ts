@@ -1,27 +1,18 @@
 // Provider-neutral `web_search`. One backend, chosen explicitly in config; no fallback.
 //   searxng: self-hosted SearXNG (or degoog in SearXNG-API mode); returns result lists.
-//   codex:   hosted Codex search via the openai-codex login; returns a cited synthesis.
+//   codex:   hosted OpenAI search via the `openai` login (Sign in with ChatGPT); returns a cited
+//            synthesis. (Backend name kept from the Codex pilot.)
 // Config: $PI_WEB_SEARCH_CONFIG, else ~/.pi/agent/web-search.json, e.g.
 //   { "backend": "searxng", "searxng": { "url": "http://searxng.local:8888/search" } }
 // Replaces pi-codex-search-pilot.ts once enabled; both register `web_search`, so enable one.
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
-import { readStoredCredential, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { MAX_QUERIES, MAX_QUERY_CHARS, SEARCH_MODEL, runCodexBatch, searchCodex } from "./lib/codex-search-client.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { MAX_QUERIES, MAX_QUERY_CHARS, SEARCH_MODEL, SEARCH_PROVIDER, runCodexBatch, searchCodex } from "./lib/codex-search-client.ts";
 import { formatSearxng, loadConfig, searchSearxng, type SearxngResult, type WebSearchConfig } from "./lib/searxng-client.ts";
 
 const BATCH_DEADLINE_MS = 60_000;
 const MAX_TOOL_TEXT = 16_000;
-
-function accountIdFromToken(token: string): string | undefined {
-  const parts = token.split(".");
-  if (parts.length !== 3) return undefined;
-  try {
-    const value = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"));
-    const id = value?.["https://api.openai.com/auth"]?.chatgpt_account_id;
-    return typeof id === "string" && id.length > 0 ? id : undefined;
-  } catch { return undefined; }
-}
 
 type Display = {
   backend: "searxng" | "codex"; elapsedMs: number;
@@ -33,7 +24,6 @@ export type Deps = {
   load?: () => WebSearchConfig;
   searxng?: typeof searchSearxng;
   codex?: typeof searchCodex;
-  readCredential?: typeof readStoredCredential;
 };
 
 export default function webSearch(pi: ExtensionAPI) { registerWebSearch(pi); }
@@ -42,7 +32,6 @@ export function registerWebSearch(pi: ExtensionAPI, deps: Deps = {}) {
   const load = deps.load ?? (() => loadConfig());
   const searx = deps.searxng ?? searchSearxng;
   const codex = deps.codex ?? searchCodex;
-  const readCredential = deps.readCredential ?? readStoredCredential;
   // Successful batches allow follow-ups. Any failure blocks this run, not other sessions.
   let open = false, blocked = false, runId = 0;
   let active: AbortController | undefined;
@@ -109,24 +98,21 @@ export function registerWebSearch(pi: ExtensionAPI, deps: Deps = {}) {
                 error: a.error, hitCount: r?.hits.length, unresponsiveEngines: r?.unresponsiveEngines })) } };
         }
         // codex backend (same behavior as pi-codex-search-pilot.ts)
-        const token = await ctx.modelRegistry.getApiKeyForProvider("openai-codex");
+        const token = await ctx.modelRegistry.getApiKeyForProvider(SEARCH_PROVIDER);
         checkRun();
-        if (!token) throw new Error("Codex login required: /login openai-codex");
-        const credential = readCredential("openai-codex") as { type?: string; accountId?: string } | undefined;
-        const accountId = credential?.type === "oauth" && credential.accountId?.trim() || accountIdFromToken(token);
-        if (!accountId) throw new Error("Codex account ID unavailable; re-login required");
-        const batch = await runCodexBatch(params.queries, query => { checkRun(); return codex(query, token, accountId, deadline); }, deadline);
+        if (!token) throw new Error("OpenAI login required: /login openai (Sign in with ChatGPT)");
+        const batch = await runCodexBatch(params.queries, query => { checkRun(); return codex(query, token, deadline); }, deadline);
         checkRun();
         if (batch.failedCount) blocked = true;
         const text = batch.attempts.map((r, i) => r.error ? `Query ${i + 1}: FAILED (${r.error}; usage unknown)` :
           `Query ${i + 1}: ${r.query}\n${r.result?.text}\n` +
           `Provider citations (not verified pages):\n${r.result?.citations.map(c => `- ${c.title}: ${c.url}`).join("\n") || "(none)"}`).join("\n\n");
-        if (text.length > MAX_TOOL_TEXT) throw new Error("Codex search batch exceeds result limit");
-        if (!batch.completedCount) throw new Error(`Codex search failed after ${batch.attemptedCount} attempt(s); usage unknown: ${batch.attempts[0]?.error ?? "unknown"}`);
-        const summary = `Codex search: ${batch.completedCount}/${batch.requestedCount} queries completed; ` +
+        if (text.length > MAX_TOOL_TEXT) throw new Error("Web search batch exceeds result limit");
+        if (!batch.completedCount) throw new Error(`Web search failed after ${batch.attemptedCount} attempt(s); usage unknown: ${batch.attempts[0]?.error ?? "unknown"}`);
+        const summary = `Web search: ${batch.completedCount}/${batch.requestedCount} queries completed; ` +
           `${batch.failedCount} failed, ${batch.notAttemptedCount} not attempted.`;
         return { content: [{ type: "text", text: `${summary}\n\n${text}` }],
-          details: { backend: "codex", provider: "openai-codex", model: SEARCH_MODEL, evidenceKind: "provider_summary",
+          details: { backend: "codex", provider: SEARCH_PROVIDER, model: SEARCH_MODEL, evidenceKind: "provider_summary",
             elapsedMs: Math.round(performance.now() - startedAt),
             requestedQueryCount: batch.requestedCount, attemptedQueryCount: batch.attemptedCount,
             completedQueryCount: batch.completedCount, failedQueryCount: batch.failedCount,

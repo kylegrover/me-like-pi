@@ -1,8 +1,8 @@
 // Pure parts of ask_expert (extensions/pi-ask-expert.ts), testable without Pi.
 import type { SpanEntry } from "./delegation-history.ts";
 
-/** Astra only; no fallback. Web search runs on the search client's model through the same Codex login. */
-export const EXPERT = { provider: "openai-codex", id: "gpt-6-astra", label: "Astra" } as const;
+/** Astra only; no fallback. Web search runs on the search client's model through the same `openai` login. */
+export const EXPERT = { provider: "openai", id: "gpt-6.2-astra", label: "Astra" } as const;
 export const EXPERT_TOOLS = ["read", "grep", "find", "ls", "web_search", "asker_session"] as const;
 export const MAX_REQUESTS = 12;
 export const TIMEOUT_MS = 5 * 60_000;

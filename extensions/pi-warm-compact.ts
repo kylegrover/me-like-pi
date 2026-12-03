@@ -1,9 +1,9 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { CONTEXT_OVERHEAD, CUSTOM_TYPE, REQUEST_MARKER, checkpointRequest, checkpointText, estimateProjected, parseWarmArgs,
-  planWarmCompaction, realScale, type WarmPlan } from "./lib/warm-compact.ts";
-import { applyPlan, buildMap, editRequest, mergeSummary, parsePlan, planMerge, ruleEdits, sizes, splitMergeOps,
+import { CONTEXT_OVERHEAD, CUSTOM_TYPE, REQUEST_MARKER, checkpointRequest, checkpointText, estimateProjected, flagBefore, parseWarmArgs,
+  planWarmCompaction, realScale, type WarmPlan, COLD_MINUTES, DEFAULT_KEEP, estimateModes, suggestCompact } from "./lib/warm-compact.ts";
+import { applyPlan, buildMap, editRequest, mergeSummary, parsePlan, planMerge, repairElided, ruleEdits, sizes, splitMergeOps,
   type EditDraft, type MapItem, type MergePlan } from "./lib/edit-compact.ts";
 
 /**
@@ -19,7 +19,13 @@ import { applyPlan, buildMap, editRequest, mergeSummary, parsePlan, planMerge, r
  *                             any original. Repeat runs leave earlier edits alone; once the part
  *                             they compacted is over its budget, its oldest stretch (and any earlier
  *                             summary) is merged into one note, written as a Pi compaction entry.
- *   options: keep=30k (real tokens kept verbatim at the end), target=40%|auto (share of the new
+ * /warm-compact light [options]  the same, but only what came after the previous compaction's
+ *                             boundary is edited and nothing is merged, so the request after it
+ *                             reads everything up to that boundary from cache (Claude: the fork
+ *                             puts a cache marker on the message this extension flags there).
+ *                             `deep` (= edit) re-plans the whole history; use it when the cache
+ *                             will be cold anyway (ending a session).
+ *   options: keep=20k (real tokens kept verbatim at the end), target=40%|auto (share of the new
  *            conversation text to keep; auto lets the model pick 25-60%), budget=40k|off (cap on
  *            the compacted part before the oldest stretch is merged).
  * /warm-compact summary [focus]  the model writes a checkpoint summary (mode A′); old turns are
@@ -31,7 +37,7 @@ import { applyPlan, buildMap, editRequest, mergeSummary, parsePlan, planMerge, r
  * result is written. Automatic compaction is untouched; this runs only when you ask.
  */
 
-type Pending = { mode: "summary" | "edit"; plan: WarmPlan; startedAt: number; cut: number; start: number;
+type Pending = { mode: "summary" | "edit"; light?: boolean; plan: WarmPlan; startedAt: number; cut: number; start: number;
   rules?: Map<string, EditDraft>; items?: MapItem[]; realTokens?: number; scale: number; merge?: MergePlan;
   /** Estimated tokens before the cut when the run started. */
   olderEst: number;
@@ -56,6 +62,18 @@ function realContextTokens(projected: any[]): number | undefined {
 /** Chat-only status line (a custom entry: shown in the transcript, never sent to the model). */
 export const STATUS_TYPE = "pi-warm-compact-status";
 type Status = { phase: "start" | "done" | "failed"; text: string };
+/** The model's short "where things stand / next steps", shown under the compaction; not model context. */
+export const RECAP_TYPE = "pi-warm-compact-recap";
+/** Where an edit run's kept tail started: everything before it was compacted (light runs start here). */
+export const BOUNDARY_TYPE = "pi-warm-compact-boundary";
+type Boundary = { firstKeptEntryId: string };
+
+/** Boundary records on the current branch, oldest first, with their entry time. */
+function boundaries(ctx: { sessionManager: { getBranch(): any[] } }): { at: number; firstKeptEntryId: string }[] {
+  return ctx.sessionManager.getBranch()
+    .filter((e: any) => e.type === "custom" && e.customType === BOUNDARY_TYPE && typeof e.data?.firstKeptEntryId === "string")
+    .map((e: any) => ({ at: new Date(e.timestamp).getTime(), firstKeptEntryId: e.data.firstKeptEntryId }));
+}
 
 export default function warmCompact(pi: ExtensionAPI) {
   let pending: Pending | undefined;
@@ -68,6 +86,13 @@ export default function warmCompact(pi: ExtensionAPI) {
     box.addChild(new Text(theme.fg(color as never, `warm-compact: ${d.text}`), 0, 0));
     return box;
   });
+  pi.registerEntryRenderer<{ text: string }>(RECAP_TYPE, (entry, _options, theme) => {
+    if (!entry.data?.text) return undefined;
+    const box = new Box(1, 1, t => theme.bg("customMessageBg", t));
+    box.addChild(new Text(`${theme.fg("accent", theme.bold("Where things stand"))}
+${entry.data.text}`, 0, 0));
+    return box;
+  });
   const fmt = (n: unknown) => typeof n === "number" ? n.toLocaleString("en-US") : "?";
   const k = (n: number) => `${Math.round(n / 1000)}k`;
 
@@ -76,11 +101,64 @@ export default function warmCompact(pi: ExtensionAPI) {
     ctx.ui.notify(`warm-compact: ${msg}`, type);
   };
 
+  /** The dialog: makeup, then light / deep / settings; returns the arguments to run with, or undefined. */
+  async function chooseMode(ctx: ExtensionCommandContext): Promise<string | undefined> {
+    const projected = ctx.sessionManager.buildSessionProjection().entries as any[];
+    const realTokens = realContextTokens(projected);
+    const scale = realScale(realTokens, estimateProjected(projected));
+    const plan = planWarmCompaction(projected, DEFAULT_KEEP / scale);
+    if (!plan) return "light"; // nothing to compact: the run itself says so
+    const cut = projected.findIndex(p => p.sourceEntry.id === plan.firstKeptEntryId);
+    const start = projected[0]?.sourceEntry.type === "compaction" ? 1 : 0;
+    const last = boundaries(ctx).at(-1);
+    const bIndex = boundaries(ctx).map(b => projected.findIndex(p => p.sourceEntry.id === b.firstKeptEntryId)).filter(i => i > start).at(-1);
+    const hasBoundary = bIndex !== undefined;
+    const real = (from: number, to: number) => to > from ? estimateProjected(projected, from, to) * scale : 0;
+    const kept = real(cut, projected.length);
+    // A boundary inside the kept tail: everything before the tail is already compacted, nothing is new.
+    const compacted = hasBoundary ? real(0, Math.min(bIndex!, cut)) : 0;
+    const fresh = real(hasBoundary ? bIndex! : 0, cut);
+    const total = Math.max(realTokens ?? 0, compacted + fresh + kept);
+    const lastReply = [...ctx.sessionManager.getBranch()].reverse().find((e: any) => e.type === "message" && e.message?.role === "assistant");
+    const idleMinutes = lastReply ? (Date.now() - new Date(lastReply.timestamp).getTime()) / 60_000 : undefined;
+    const makeup = { total, compacted, fresh, kept, hasBoundary, idleMinutes };
+    const { pick, reason } = suggestCompact(makeup);
+    const est = estimateModes(makeup);
+    const since = last && hasBoundary ? new Date(last.at).toTimeString().slice(0, 5) : undefined;
+    const cache = idleMinutes === undefined ? "" : idleMinutes >= COLD_MINUTES ? `, cache probably cold (last request ${Math.round(idleMinutes)} min ago)` : `, cache warm (last request ${Math.round(idleMinutes)} min ago)`;
+    const title = [
+      `warm-compact: ${k(total)} in context${cache}`,
+      hasBoundary ? `  already compacted (before ${since}): ~${k(compacted)}` : "  no earlier compaction recorded on this branch",
+      `  ${hasBoundary ? `new since ${since}` : "older history"}: ~${k(fresh)}`,
+      `  kept verbatim at the end: ~${k(kept)} (keep=${k(DEFAULT_KEEP)})`,
+      ...(reason ? [`  ⚠ ${reason}`] : []),
+    ].join("\n");
+    const usd = (n: number) => `$${n.toFixed(2)}`;
+    const light = `Light: ~${k(est.light.after)} after, next request writes ~${k(est.light.write)} (~${usd(est.light.usd)})`;
+    const deep = `Deep: ~${k(est.deep.after)} after, next request writes ~${k(est.deep.write)} (~${usd(est.deep.usd)})`;
+    const settings = "Change settings…";
+    const options = hasBoundary ? (pick === "light" ? [light, deep] : [deep, light]) : [deep];
+    const choice = await ctx.ui.select(title, [...options, settings]);
+    if (choice === undefined) return undefined;
+    if (choice === settings) {
+      const typed = await ctx.ui.input("warm-compact options (empty = defaults)", `${pick} keep=20k target=40% budget=40k [focus…]`);
+      return typed === undefined ? undefined : typed.trim() || pick;
+    }
+    return choice === light ? "light" : "deep";
+  }
+
   pi.registerCommand("warm-compact", {
-    description: "Cache-warm compaction: `/warm-compact [keep=30k] [target=40%|auto] [budget=40k|off] [focus]` (edits, recallable) or `/warm-compact summary [keep=30k] [focus]` (checkpoint summary).",
-    handler: async (args: string, ctx: ExtensionCommandContext) => {
+    description: "Cache-warm compaction. `/warm-compact` alone shows the context's makeup and asks light or deep; `/warm-compact light|deep [keep=30k] [target=40%|auto] [budget=40k|off] [focus]` runs directly (edits, recallable); `/warm-compact summary [keep=30k] [focus]` (checkpoint summary).",
+    handler: async (input: string, ctx: ExtensionCommandContext) => {
+      let args = input;
       if (pending) return ctx.ui.notify("warm-compact: already running", "warning");
       if (!ctx.isIdle()) return ctx.ui.notify("warm-compact: wait until the agent is idle", "warning");
+      // No options: show the context's makeup and ask light or deep (Enter takes the suggestion).
+      if (!args.trim() && ctx.hasUI) {
+        const picked = await chooseMode(ctx);
+        if (picked === undefined) return;
+        args = picked;
+      }
       const opts = parseWarmArgs(args);
       if (opts.errors.length) return ctx.ui.notify(`warm-compact: ${opts.errors.join("; ")}`, "warning");
       const { mode, focus } = opts;
@@ -91,15 +169,23 @@ export default function warmCompact(pi: ExtensionAPI) {
       const plan = planWarmCompaction(projected, opts.keep / scale);
       if (!plan) return ctx.ui.notify("warm-compact: nothing to compact (the context fits in the kept tail)", "info");
       const cut = projected.findIndex(p => p.sourceEntry.id === plan.firstKeptEntryId);
-      const start = projected[0]?.sourceEntry.type === "compaction" ? 1 : 0;
+      let start = projected[0]?.sourceEntry.type === "compaction" ? 1 : 0;
+      // Light: start at the previous run's kept tail; everything before it stays exactly as cached.
+      let lightNote = "";
+      if (opts.light) {
+        const previous = boundaries(ctx).map(b => projected.findIndex(p => p.sourceEntry.id === b.firstKeptEntryId)).filter(i => i > start).at(-1);
+        if (previous !== undefined && previous >= cut) return ctx.ui.notify("warm-compact: nothing new to compact since the last compaction (it is all in the kept tail)", "info");
+        if (previous !== undefined) start = previous;
+        else lightNote = " (no earlier compaction on this branch, so from the start)";
+      }
       const olderEst = estimateProjected(projected, 0, cut);
-      pending = { mode, plan, startedAt: Date.now(), cut, start, realTokens, scale, olderEst };
+      pending = { mode, light: opts.light, plan, startedAt: Date.now(), cut, start, realTokens, scale, olderEst };
       const before = realTokens ? ` of ${k(realTokens)} in context` : "";
       const kr = (n: number) => k(n * scale);
       let request: string;
       if (mode === "edit") {
         const items = buildMap(projected, start, cut);
-        const merge = planMerge(projected, items, cut, opts.budget / scale);
+        const merge = opts.light ? undefined : planMerge(projected, items, cut, opts.budget / scale);
         const rules = ruleEdits(projected, merge ? merge.keepIndex : start, cut);
         const s = sizes(projected, start, cut, rules);
         const top = projected[0]?.sourceEntry;
@@ -111,7 +197,7 @@ export default function warmCompact(pi: ExtensionAPI) {
         request = editRequest(plan.boundaryHint, items, s.before - s.after, { focus, target: opts.target, merge, scale });
         const target = opts.target === "auto" ? "target auto (25-60%)" : `target ${Math.round((opts.target ?? 0.4) * 100)}%`;
         const merging = merge ? `; the compacted part is ~${kr(merge.compactedTokens)}, over its ${k(opts.budget)} budget, so its oldest ~${kr(merge.tokens)} gets merged into one note` : "";
-        pi.appendEntry<Status>(STATUS_TYPE, { phase: "start", text: `edit mode${before}: rules shrink the older ~${kr(s.before)} to ~${kr(s.after)} (${rules.size} edits); asking the model for a plan over ${items.length} messages (${target})${merging}; keeping ~${kr(plan.keptTokens)} verbatim${focus ? ` (focus: ${focus})` : ""}` });
+        pi.appendEntry<Status>(STATUS_TYPE, { phase: "start", text: `${opts.light ? `light mode${lightNote}` : "edit mode"}${before}: rules shrink the older ~${kr(s.before)} to ~${kr(s.after)} (${rules.size} edits); asking the model for a plan over ${items.length} messages (${target})${merging}; keeping ~${kr(plan.keptTokens)} verbatim${focus ? ` (focus: ${focus})` : ""}` });
       } else {
         request = checkpointRequest(plan, focus);
         pi.appendEntry<Status>(STATUS_TYPE, { phase: "start", text: `asking for a checkpoint${before}: ~${kr(plan.summarizedTokens)} summarized inside the cached context, ~${kr(plan.keptTokens)} kept verbatim${focus ? ` (focus: ${focus})` : ""}` });
@@ -216,9 +302,11 @@ export default function warmCompact(pi: ExtensionAPI) {
       finish(ctx, `done in ${secs}s: ${numbers}`);
       return {
         entries: [...event.entries, ...hide, ...edits,
+          { type: "custom" as const, customType: BOUNDARY_TYPE, data: { firstKeptEntryId: p.plan.firstKeptEntryId } satisfies Boundary },
           { type: "custom" as const, customType: STATUS_TYPE, data: { phase: "done",
-            text: `edit mode done in ${secs}s. Older context ~${k(real(p.olderEst))} → ~${k(real(olderAfter))}${after !== undefined ? ` (whole context ~${k(p.realTokens!)} → ~${k(after)})` : ""}; ${edits.length} edits, ${parsed.ops.length} model ops${skipped.length ? `, ${skipped.length} skipped` : ""}${merged}; last ~${k(real(p.plan.keptTokens))} verbatim. ${cache}: ${numbers}${skipped.length ? `\nSkipped: ${skipped.join("; ")}` : ""}` } satisfies Status },
-          ...compaction],
+            text: `${p.light ? "light" : "edit"} mode done in ${secs}s. Older context ~${k(real(p.olderEst))} → ~${k(real(olderAfter))}${after !== undefined ? ` (whole context ~${k(p.realTokens!)} → ~${k(after)})` : ""}; ${edits.length} edits, ${parsed.ops.length} model ops${skipped.length ? `, ${skipped.length} skipped` : ""}${merged}; last ~${k(real(p.plan.keptTokens))} verbatim. ${cache}: ${numbers}${skipped.length ? `\nSkipped: ${skipped.join("; ")}` : ""}` } satisfies Status },
+          ...compaction,
+          ...(parsed.recap ? [{ type: "custom" as const, customType: RECAP_TYPE, data: { text: parsed.recap } }] : [])],
         continue: false,
       };
     }
@@ -238,4 +326,40 @@ export default function warmCompact(pi: ExtensionAPI) {
   });
 
   pi.on("session_before_switch", () => { pending = undefined; });
+
+  // Claude: flag the last message before the newest boundary, so the fork puts a cache marker there
+  // and every later request reads up to it. On the first request after a compaction the previous
+  // boundary is flagged too: it is read from cache while the new one is written.
+  pi.on("context_with_system", (event: any, ctx) => {
+    if (ctx.model?.provider !== "claude-code") return;
+    const marks = boundaries(ctx);
+    if (marks.length === 0) return;
+    const projected = ctx.sessionManager.buildSessionProjection().entries as any[];
+    const timeOf = (id: string) => projected.find(p => p.sourceEntry.id === id)?.messages?.[0]?.timestamp;
+    const newest = marks.at(-1)!;
+    const repliedSince = event.messages.some((m: any) => m.role === "assistant" && m.timestamp > newest.at);
+    const wanted = (repliedSince ? [newest] : marks.slice(-2)).map(b => timeOf(b.firstKeptEntryId)).filter((t): t is number => typeof t === "number");
+    const flags = flagBefore(event.messages, wanted);
+    return flags ? { messages: flags } : undefined;
+  });
+
+  // Sessions compacted before the fix hold `{ _elided }` arguments. OpenAI replays codemode as a
+  // grammar tool and needs its `code` string, so a model switch to OpenAI failed. Repair those
+  // calls for OpenAI requests only (Claude keeps the stored form, so its cache is untouched).
+  // context_with_system keeps mid-session system messages (tool additions) in place; a changed list
+  // from `context` would fold them into the leading one and rewrite the cache (see pi-timestamps).
+  pi.on("context_with_system", (event: any, ctx) => {
+    if (!/^openai/.test(ctx.model?.api ?? "")) return;
+    const tools = new Map<string, string | undefined>();
+    const inputOf = (name: string) => {
+      if (!tools.has(name)) {
+        const p: any = pi.getAllTools().find((t) => t.name === name)?.parameters;
+        const req = Array.isArray(p?.required) && p.required.length === 1 ? p.required[0] : undefined;
+        tools.set(name, req && p.properties?.[req]?.type === "string" ? req : undefined);
+      }
+      return tools.get(name);
+    };
+    const messages = repairElided(event.messages, inputOf);
+    return messages ? { messages } : undefined;
+  });
 }

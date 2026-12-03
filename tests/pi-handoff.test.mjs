@@ -5,29 +5,43 @@ import { stepDownModel } from '../extensions/lib/pi-handoff.ts';
 
 const history = (h, args) => h.tools.get('handoff_history').execute('tool', args, undefined, undefined, h.ctx);
 const flush = () => new Promise(resolve => setImmediate(resolve));
-const explicitWorker = '--model openai-codex/gpt-6-luna --thinking xhigh -- Change only example.txt; validate, then stop.';
+const explicitWorker = '--model openai/gpt-6-luna --thinking xhigh -- Change only example.txt; validate, then stop.';
 
 test('step-down ladder: newest model one tier lower on the same provider only', () => {
-  const refs = ['openai-codex/gpt-6-sol', 'openai-codex/gpt-6.1-sol', 'openai-codex/gpt-6.1-terra',
-    'openai-codex/gpt-6-luna', 'openai/gpt-6.1-terra', 'claude-code/claude-sonnet-5', 'claude-code/claude-sonnet-5-5',
+  const refs = ['openai/gpt-6-sol', 'openai/gpt-6.1-sol', 'openai/gpt-6.1-terra',
+    'openai/gpt-6-luna', 'openai/gpt-6.1-terra', 'claude-code/claude-sonnet-5', 'claude-code/claude-sonnet-5-5',
     'claude-code/claude-haiku-4-5-20251001', 'claude-code/claude-haiku-5-5', 'claude-code/default']
     .map(r => { const [provider, id] = r.split('/'); return { provider, id }; });
   const down = (provider, id) => { const m = stepDownModel({ provider, id }, refs); return m && `${m.provider}/${m.id}`; };
-  assert.equal(down('openai-codex', 'gpt-6-astra'), 'openai-codex/gpt-6.1-sol');
-  assert.equal(down('openai-codex', 'gpt-6.1-sol'), 'openai-codex/gpt-6.1-terra');
+  assert.equal(down('openai', 'gpt-6-astra'), 'openai/gpt-6.1-sol');
   assert.equal(down('openai', 'gpt-6.1-sol'), 'openai/gpt-6.1-terra');
-  assert.equal(down('openai-codex', 'gpt-6.1-terra'), 'openai-codex/gpt-6-luna');
+  assert.equal(down('openai', 'gpt-6.1-sol'), 'openai/gpt-6.1-terra');
+  assert.equal(down('openai', 'gpt-6.1-terra'), 'openai/gpt-6-luna');
   assert.equal(down('claude-code', 'claude-opus-5-5'), 'claude-code/claude-sonnet-5-5');
   assert.equal(down('claude-code', 'claude-sonnet-5-5'), 'claude-code/claude-haiku-5-5');
-  for (const [p, id] of [['openai-codex', 'gpt-6-luna'], ['claude-code', 'claude-haiku-5-5'],
+  for (const [p, id] of [['openai', 'gpt-6-luna'], ['claude-code', 'claude-haiku-5-5'],
     ['claude-code', 'default'], ['anthropic', 'claude-opus-5-5'], ['openai', 'gpt-5.5']]) assert.equal(down(p, id), undefined, id);
+});
+
+test('handoff_history starts inactive and switches on at the first checkpoint, or at start if the session has one', async () => {
+  const h = handoffHarness();
+  assert.equal(h.tools.get('handoff_history').defaultActive, false);
+  assert.ok(!h.pi.getActiveTools().includes('handoff_history'), 'off before any handoff');
+  await h.start();
+  assert.ok(h.pi.getActiveTools().includes('handoff_history'), 'on after the first checkpoint');
+  h.pi.setActiveTools([]);
+  await h.emit('session_start', {});
+  assert.ok(h.pi.getActiveTools().includes('handoff_history'), 'on at start when the session already has a handoff');
+  const fresh = handoffHarness();
+  await fresh.emit('session_start', {});
+  assert.deepEqual(fresh.pi.getActiveTools(), [], 'a session without handoffs leaves it off');
 });
 
 test('handoff: exact checkpoint, read-only Git capture, default step-down at xhigh and bounded prompt', async () => {
   const h = handoffHarness(); await h.start();
   assert.equal(h.saved().phase, 'working');
   assert.equal(h.ctx.model.id, 'gpt-6.1-sol'); assert.equal(h.pi.getThinkingLevel(), 'xhigh');
-  assert.deepEqual(h.saved().worker, { provider: 'openai-codex', id: 'gpt-6.1-sol' });
+  assert.deepEqual(h.saved().worker, { provider: 'openai', id: 'gpt-6.1-sol' });
   assert.equal(h.saved().workerThinking, 'xhigh');
   assert.deepEqual(h.models, ['gpt-6.1-sol']); assert.deepEqual(h.thinkingChanges, ['xhigh']);
   assert.equal(h.sm.getEntry(h.saved().checkpointId).type, 'custom');
@@ -165,7 +179,7 @@ test('reload restores only the working checkpoint, never sends a prompt automati
 test('explicit worker model/reasoning overrides preserve and restore review settings', async () => {
   const h = handoffHarness(); await h.start(explicitWorker);
   assert.equal(h.saved().phase, 'working');
-  assert.deepEqual(h.saved().worker, { provider: 'openai-codex', id: 'gpt-6-luna' });
+  assert.deepEqual(h.saved().worker, { provider: 'openai', id: 'gpt-6-luna' });
   assert.equal(h.saved().workerThinking, 'xhigh');
   assert.equal(h.saved().assignment, 'Change only example.txt; validate, then stop.');
   assert.equal(h.pi.getThinkingLevel(), 'xhigh');
@@ -175,7 +189,7 @@ test('explicit worker model/reasoning overrides preserve and restore review sett
 });
 
 test('explicit current model with reasoning override needs no model reset and restores effort', async () => {
-  const h = handoffHarness(); await h.start('--model openai-codex/gpt-6-astra --thinking high -- inspect only');
+  const h = handoffHarness(); await h.start('--model openai/gpt-6-astra --thinking high -- inspect only');
   assert.equal(h.pi.getThinkingLevel(), 'high'); assert.equal(h.saved().workerThinking, 'high');
   assert.deepEqual(h.models, []);
   await h.finish();
@@ -216,7 +230,7 @@ test('cross-provider handoff defaults to xhigh and restores original review', as
   await h.reload(); assert.equal(h.sent.length, 1);
   assert.equal(h.saved().worker.provider, 'claude-code');
   await h.finish();
-  assert.equal(h.ctx.model.provider, 'openai-codex'); assert.equal(h.ctx.model.id, 'gpt-6-astra');
+  assert.equal(h.ctx.model.provider, 'openai'); assert.equal(h.ctx.model.id, 'gpt-6-astra');
   assert.equal(h.pi.getThinkingLevel(), 'medium'); assert.equal(h.saved().phase, 'returned');
 });
 

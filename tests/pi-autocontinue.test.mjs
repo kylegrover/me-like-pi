@@ -101,7 +101,7 @@ test('does not wait past the cache window unless mode is always', () => {
 
 test('Esc, typing, model switch and /autocontinue off all cancel', () => {
   for (const cancel of [h => h.press('\u001b'), h => h.emit('input', { text: 'hi' }),
-    h => { h.ctx.model = { provider: 'openai-codex', id: 'gpt' }; h.emit('model_select', {}); }, h => h.command('off')]) {
+    h => { h.ctx.model = { provider: 'openai', id: 'gpt' }; h.emit('model_select', {}); }, h => h.command('off')]) {
     const h = harness();
     h.hit(sec(T0 + 10 * 60_000));
     assert.equal(h.clock.pending(), 1);

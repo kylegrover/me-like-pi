@@ -1,5 +1,7 @@
 import type * as Pi from "@earendil-works/pi-coding-agent";
 import type { Message, Tool } from "@earendil-works/pi-ai";
+import { hostname } from "node:os";
+import { currentVars, expandGlobalContext } from "./context-include.ts";
 
 export type WorkerToolSDK = Pick<typeof Pi, "DefaultResourceLoader" | "getAgentDir" | "createCodemodeExtension" |
   "createReadToolDefinition" | "createBashToolDefinition" | "createEditToolDefinition" | "createWriteToolDefinition" |
@@ -18,7 +20,7 @@ export function inheritedTools(messages: Message[]) {
 
 /** Independent implementations, not calls back into the waiting parent's tool pipeline. */
 export async function workerTools(sdk: WorkerToolSDK, cwd: string, messages: Message[], settingsManager: Pi.SettingsManager,
-  toolInfo: Pick<Pi.ToolInfo, "name" | "exposure" | "namespace">[] = []) {
+  toolInfo: Pick<Pi.ToolInfo, "name" | "exposure" | "namespace">[] = [], fresh = false) {
   const declarations = inheritedTools(messages);
   const inherited = new Map(declarations.map(tool => [tool.name, tool]));
   const metadata = new Map(toolInfo.map(tool => [tool.name, tool]));
@@ -36,8 +38,18 @@ export async function workerTools(sdk: WorkerToolSDK, cwd: string, messages: Mes
     }
   }
   const loader = new sdk.DefaultResourceLoader({ cwd, agentDir: sdk.getAgentDir(), settingsManager,
-    noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    noExtensions: true, noSkills: !fresh, noPromptTemplates: true, noThemes: true, noContextFiles: !fresh,
     extensionFactories: [pi => {
+      if (fresh) {
+        // Normal local tools only, not parent's declarations. No delegate to call or discover.
+        const vars = currentVars(process.platform, hostname());
+        pi.on("before_agent_start", event => {
+          expandGlobalContext(event.systemPromptOptions.contextFiles, sdk.getAgentDir(), vars);
+        });
+        for (const tool of local) pi.registerTool(tool);
+        sdk.createCodemodeExtension()(pi);
+        return;
+      }
       // Keep the parent's structured instructions rather than replacing them with a
       // newly discovered project context. Preserve original transcript ordering.
       pi.on("before_agent_start", event => {
@@ -83,5 +95,6 @@ export async function workerTools(sdk: WorkerToolSDK, cwd: string, messages: Mes
   const errors = loader.getExtensions().errors;
   if (errors.length) throw new Error(`Worker tool loading failed: ${errors.map(error => error.error).join("; ")}`);
   // Keep declaration order; only add codemode when the parent did not have it.
-  return { loader, tools: [...declarations.map(tool => tool.name), ...(!inherited.has("codemode") ? ["codemode"] : [])], unavailable };
+  const names = fresh ? local.map(tool => tool.name) : declarations.map(tool => tool.name);
+  return { loader, tools: [...names, ...(!inherited.has("codemode") ? ["codemode"] : [])], unavailable };
 }

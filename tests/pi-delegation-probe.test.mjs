@@ -134,7 +134,7 @@ test('live entry point refuses execution without explicit --live consent', () =>
 
 test('installed OpenAI subscription-auth shape preserves tail prefix and omits unsupported effort updates',
   { skip: !process.env.PI_PACKAGE_ROOT }, async () => {
-    const n = await loadDelegationNative(process.env.PI_PACKAGE_ROOT), model = n.models[1];
+    const n = await loadDelegationNative(process.env.PI_PACKAGE_ROOT), model = n.models[0];
     const scenarios = probeCases(1);
     const base = await n.capture(model, scenarios[0].messages, scenarios[0].sessionId, true);
     const tail = await n.capture(model, scenarios[3].messages, scenarios[3].sessionId, true);

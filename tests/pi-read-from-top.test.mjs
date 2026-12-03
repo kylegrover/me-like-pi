@@ -96,8 +96,9 @@ for (const hidden of [false, true]) {
     reply.updateContent(message(lines(30), ''), true); frame();
     assert.equal(sv.isFollowingEnd, true, 'only thinking so far: keeps following');
     reply.updateContent(message(lines(30), lines(40)), true); frame();
-    const content = reply.children[0].mouseLayout.children;
-    const thinkingRows = content[0].height + content[1].height + content[2].height; // spacer, thinking run, spacer
+    const c = reply.children[0];
+    const heights = c.childLines ? c.childLines.parts.map(p => p.length) : c.mouseLayout.children.map(r => r.height); // Pi 1.6+ / <= 1.5
+    const thinkingRows = heights[0] + heights[1] + heights[2]; // spacer, thinking run, spacer
     assert.equal(sv.scrollTop, 3 + 20 + thinkingRows, 'pinned on the answer, past the thinking');
     assert.ok(hidden ? thinkingRows === 3 : thinkingRows > 30, `thinking rows: ${thinkingRows}`);
     r.end();

@@ -11,6 +11,17 @@ export type Vars = { os: string; host: string };
 export type Included = { path: string; content: string };
 export type Expansion = { included: Included[]; missing: string[]; skipped: string[] };
 
+/** Apply the same global includes to a normal Pi turn or a fresh worker turn. */
+export function expandGlobalContext(files: Included[], agentDir: string, vars: Vars): Expansion | undefined {
+  for (const i of duplicateIndexes(files).reverse()) files.splice(i, 1);
+  const index = files.findIndex(f => isAgentDirFile(f.path, agentDir));
+  if (index < 0) return;
+  const expansion = expandIncludes([files[index]!], vars);
+  const present = new Set(files.map(f => f.path));
+  files.splice(index + 1, 0, ...expansion.included.filter(f => !present.has(f.path)));
+  return expansion;
+}
+
 /** windows | mac | linux (anything else passes through), and the short lowercase hostname. */
 export function currentVars(platform: string = process.platform, hostname = ""): Vars {
   const os = platform === "win32" ? "windows" : platform === "darwin" ? "mac" : platform;
